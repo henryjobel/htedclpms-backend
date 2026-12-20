@@ -251,47 +251,34 @@ router.delete("/:id", authenticate, async (req: Request, res: Response) => {
     const projectId = req.params.id as string;
     const existing = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
     if (!existing) return res.status(404).json({ error: "Project not found" });
+    // Cascade is ~35 deleteMany calls; Prisma's default interactive-transaction
+    // timeout is 5s, which this exceeded on remote MongoDB. Give it room and
+    // use relation filters instead of pre-fetching ID lists (fewer round-trips).
     await prisma.$transaction(async (tx) => {
-      const [vouchers, purchaseOrders, grns, assets, installments, quotations] = await Promise.all([
-        tx.voucher.findMany({ where: { projectId }, select: { id: true } }),
-        tx.purchaseOrder.findMany({ where: { projectId }, select: { id: true } }),
-        tx.gRN.findMany({ where: { po: { projectId } }, select: { id: true } }),
-        tx.assetItem.findMany({ where: { projectId }, select: { id: true } }),
-        tx.installment.findMany({ where: { projectId }, select: { id: true } }),
-        tx.quotation.findMany({ where: { projectId }, select: { id: true } }),
-      ]);
-
-      const voucherIds = vouchers.map((item) => item.id);
-      const purchaseOrderIds = purchaseOrders.map((item) => item.id);
-      const grnIds = grns.map((item) => item.id);
-      const assetIds = assets.map((item) => item.id);
-      const installmentIds = installments.map((item) => item.id);
-      const quotationIds = quotations.map((item) => item.id);
-
       await tx.ledgerEntry.deleteMany({
-        where: { OR: [{ projectId }, { voucherId: { in: voucherIds } }] },
+        where: { OR: [{ projectId }, { voucher: { projectId } }] },
       });
-      await tx.voucher.deleteMany({ where: { id: { in: voucherIds } } });
+      await tx.voucher.deleteMany({ where: { projectId } });
 
-      await tx.installmentSchedule.deleteMany({ where: { installmentId: { in: installmentIds } } });
+      await tx.installmentSchedule.deleteMany({ where: { installment: { projectId } } });
       await tx.installment.deleteMany({ where: { projectId } });
 
       await tx.requisitionItem.deleteMany({ where: { requisition: { projectId } } });
       await tx.materialRequisition.deleteMany({ where: { projectId } });
 
-      await tx.gRNItem.deleteMany({ where: { grnId: { in: grnIds } } });
-      await tx.gRN.deleteMany({ where: { id: { in: grnIds } } });
-      await tx.bill.deleteMany({ where: { OR: [{ projectId }, { poId: { in: purchaseOrderIds } }] } });
-      await tx.purchaseOrderItem.deleteMany({ where: { poId: { in: purchaseOrderIds } } });
+      await tx.gRNItem.deleteMany({ where: { grn: { po: { projectId } } } });
+      await tx.gRN.deleteMany({ where: { po: { projectId } } });
+      await tx.bill.deleteMany({ where: { OR: [{ projectId }, { po: { projectId } }] } });
+      await tx.purchaseOrderItem.deleteMany({ where: { po: { projectId } } });
       await tx.purchaseOrder.deleteMany({ where: { projectId } });
       await tx.rFQ.deleteMany({ where: { projectId } });
 
       await tx.billingRecord.deleteMany({ where: { projectId } });
       await tx.workOrder.deleteMany({ where: { projectId } });
-      await tx.quotationItem.deleteMany({ where: { quotationId: { in: quotationIds } } });
+      await tx.quotationItem.deleteMany({ where: { quotation: { projectId } } });
       await tx.quotation.deleteMany({ where: { projectId } });
 
-      await tx.assetMaintenanceLog.deleteMany({ where: { assetId: { in: assetIds } } });
+      await tx.assetMaintenanceLog.deleteMany({ where: { asset: { projectId } } });
       await tx.assetItem.deleteMany({ where: { projectId } });
 
       await tx.propertySale.deleteMany({ where: { projectId } });
@@ -315,7 +302,7 @@ router.delete("/:id", authenticate, async (req: Request, res: Response) => {
       await tx.projectDesignRecord.deleteMany({ where: { projectId } });
 
       await tx.project.delete({ where: { id: projectId } });
-    });
+    }, { maxWait: 15000, timeout: 60000 });
     res.json({ success: true, message: "Project deleted" });
   } catch (err: unknown) {
     console.error("Project delete failed", err); res.status(400).json({ error: `Could not delete project: ${(err as Error).message}` });
