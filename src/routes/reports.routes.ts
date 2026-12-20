@@ -88,7 +88,7 @@ router.get("/export/:type", authenticate, async (req: Request, res: Response) =>
 
 router.get("/operational", authenticate, async (_req: Request, res: Response) => {
   try {
-    const [installments, vouchers, bills, grns, workOrders, quotes, billingRecords] = await Promise.all([
+    const [installments, vouchers, bills, grns, workOrders, quotes, billingRecords, sales] = await Promise.all([
       prisma.installment.findMany({ include: { project: { select: { name: true } } }, orderBy: { createdAt: "desc" }, take: 50 }),
       prisma.voucher.findMany({ include: { project: { select: { name: true } } }, orderBy: { voucherDate: "desc" }, take: 100 }),
       prisma.bill.findMany({ include: { project: { select: { name: true } }, supplier: { select: { name: true } }, contractor: { select: { name: true } } }, orderBy: { billDate: "desc" }, take: 100 }),
@@ -96,6 +96,7 @@ router.get("/operational", authenticate, async (_req: Request, res: Response) =>
       prisma.workOrder.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
       prisma.quotation.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
       prisma.billingRecord.findMany({ include: { project: { select: { name: true } } }, orderBy: { billingDate: "desc" }, take: 100 }),
+      prisma.propertySale.findMany(),
     ]);
 
     const receipts = vouchers.filter((row) => row.type === "RECEIPT");
@@ -112,7 +113,7 @@ router.get("/operational", authenticate, async (_req: Request, res: Response) =>
           totalPayments: payments.reduce((sum, row) => sum + row.amount, 0),
           totalExpenses: expenses.reduce((sum, row) => sum + row.amount, 0),
           totalPayables: payables.reduce((sum, row) => sum + row.amount, 0),
-          totalReceivables: receivables.reduce((sum, row) => sum + (row.totalAmount - row.paid), 0),
+          totalReceivables: sales.reduce((sum, row) => sum + Math.max(row.dueAmount, 0), 0),
           totalGRNs: grns.length,
           totalQuotes: quotes.length,
           totalWorkOrders: workOrders.length,

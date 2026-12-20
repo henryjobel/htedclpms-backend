@@ -520,10 +520,23 @@ router.post("/installments/:id/pay", authenticate, async (req: Request, res: Res
           status: newPaidAmount >= schedule.amount ? "paid" : "partial",
         },
       });
-      await tx.installment.update({
+      const installment = await tx.installment.update({
         where: { id: installmentId },
         data: { paid: { increment: paymentAmount } },
+        include: { project: { select: { id: true } } },
       });
+      // Keep the linked sale in sync so due actually decreases.
+      const sale = await tx.propertySale.findFirst({
+        where: { projectId: installment.projectId, customerName: installment.client, unit: { unitNo: installment.unit } },
+        orderBy: { saleDate: "desc" },
+      });
+      if (sale) {
+        const paidAmount = Math.min(sale.paidAmount + paymentAmount, sale.saleAmount);
+        await tx.propertySale.update({
+          where: { id: sale.id },
+          data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+        });
+      }
     });
 
     res.json({ success: true, message: "Payment recorded" });
@@ -907,7 +920,7 @@ router.get("/cash-flow", authenticate, async (_req: Request, res: Response) => {
 // GET /api/accounts/dashboard-summary
 router.get("/dashboard-summary", authenticate, async (_req: Request, res: Response) => {
   try {
-    const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders] = await Promise.all([
+    const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders, sales, vouchers] = await Promise.all([
       prisma.project.findMany({ include: { projectExpenses: true, installments: true } }),
       prisma.installment.findMany({ include: { schedule: true } }),
       prisma.bill.findMany({ where: { status: "unpaid" } }),
@@ -915,14 +928,19 @@ router.get("/dashboard-summary", authenticate, async (_req: Request, res: Respon
       prisma.materialRequisition.count({ where: { status: "PENDING" } }),
       prisma.rFQ.count({ where: { status: "PENDING" } }),
       prisma.purchaseOrder.count({ where: { status: { in: ["DRAFT", "SENT"] } } }),
+      prisma.propertySale.findMany(),
+      prisma.voucher.findMany({ where: { status: { in: ["approved", "APPROVED"] } } }),
     ]);
 
     const paidBills = await prisma.bill.findMany({ where: { status: "paid" } });
 
-    const totalIncome = installments.reduce((a, i) => a + i.paid, 0);
-    const totalExpense = projects.flatMap((p) => p.projectExpenses).reduce((a, e) => a + e.amount, 0);
+    const salesCollected = sales.reduce((a, s2) => a + s2.paidAmount, 0);
+    const receiptVouchers = vouchers.filter((v) => v.type === "RECEIPT").reduce((a, v) => a + v.amount, 0);
+    const totalIncome = salesCollected + receiptVouchers;
+    const paymentVouchers = vouchers.filter((v) => v.type === "PAYMENT").reduce((a, v) => a + v.amount, 0);
+    const totalExpense = projects.flatMap((p) => p.projectExpenses).reduce((a, e) => a + e.amount, 0) + paymentVouchers;
     const accountsPayable = bills.reduce((a, b) => a + b.amount, 0);
-    const totalDue = installments.reduce((a, i) => a + (i.totalAmount - i.paid), 0);
+    const totalDue = sales.reduce((a, s2) => a + Math.max(s2.dueAmount, 0), 0);
     const lowStockItems = products.filter((p) => p.stock < p.minStock).length;
     const cashFlow = buildCashFlowSeries(
       installments.flatMap((inst) => inst.schedule),
