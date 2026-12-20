@@ -546,6 +546,14 @@ router.delete("/sales/:id", authenticate, async (req: Request, res: Response) =>
     if (!sale) return res.status(404).json({ error: "Sale not found" });
 
     await prisma.$transaction(async (tx) => {
+      // Remove installment plans created for this sale (no orphan plans).
+      const unit = await tx.propertyUnit.findUnique({ where: { id: sale.unitId }, select: { unitNo: true } });
+      const plans = await tx.installment.findMany({
+        where: { projectId: sale.projectId, client: sale.customerName, ...(unit ? { unit: unit.unitNo } : {}) },
+        select: { id: true },
+      });
+      await tx.installmentSchedule.deleteMany({ where: { installmentId: { in: plans.map((x) => x.id) } } });
+      await tx.installment.deleteMany({ where: { id: { in: plans.map((x) => x.id) } } });
       await tx.propertySale.delete({ where: { id: saleId } });
       if (sale.bookingId) {
         await tx.propertyBooking.update({
@@ -611,6 +619,25 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
     });
 
     res.status(201).json({ success: true, data: installment });
+  } catch (err: unknown) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// POST /api/real-estate/sales/:id/collect — record a collection against a sale
+router.post("/sales/:id/collect", authenticate, async (req: Request, res: Response) => {
+  try {
+    const amount = Number(req.body.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: "Collection amount must be greater than zero" });
+    const sale = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
+    if (!sale) return res.status(404).json({ error: "Sale not found" });
+    if (amount > sale.dueAmount) return res.status(400).json({ error: `Collection exceeds due amount (${sale.dueAmount})` });
+    const paidAmount = sale.paidAmount + amount;
+    const updated = await prisma.propertySale.update({
+      where: { id: sale.id },
+      data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+    });
+    res.json({ success: true, data: updated, message: "Collection recorded" });
   } catch (err: unknown) {
     res.status(400).json({ error: (err as Error).message });
   }

@@ -249,6 +249,8 @@ router.put("/:id", authenticate, async (req: Request, res: Response) => {
 router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const projectId = req.params.id as string;
+    const existing = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+    if (!existing) return res.status(404).json({ error: "Project not found" });
     await prisma.$transaction(async (tx) => {
       const [vouchers, purchaseOrders, grns, assets, installments, quotations] = await Promise.all([
         tx.voucher.findMany({ where: { projectId }, select: { id: true } }),
@@ -316,7 +318,7 @@ router.delete("/:id", authenticate, async (req: Request, res: Response) => {
     });
     res.json({ success: true, message: "Project deleted" });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    console.error("Project delete failed", err); res.status(400).json({ error: `Could not delete project: ${(err as Error).message}` });
   }
 });
 
