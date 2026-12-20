@@ -5,9 +5,19 @@ import { generateVoucherNo } from "../lib/voucher-number";
 
 const router = Router();
 
-function validateAsset(body: Record<string, unknown>) {
-  const purchaseValue = Number(body.purchaseValue ?? 0);
-  const currentValue = Number(body.currentValue ?? 0);
+function validateAsset(body: Record<string, unknown>, existing?: { purchaseValue: number; currentValue: number; name: string; category: string }) {
+  // Reject booleans/objects/arrays that Number() would silently coerce (true->1, []->0)
+  for (const key of ["purchaseValue", "currentValue"] as const) {
+    const v = body[key];
+    if (v !== undefined && v !== null && v !== "" && typeof v !== "number" && typeof v !== "string") return `${key} must be a non-negative number`;
+    if (typeof v === "string" && v.trim() !== "" && Number.isNaN(Number(v))) return `${key} must be a non-negative number`;
+  }
+  const purchaseValue = body.purchaseValue === undefined || body.purchaseValue === "" ? (existing?.purchaseValue ?? 0) : Number(body.purchaseValue);
+  const currentValue = body.currentValue === undefined || body.currentValue === "" ? (existing?.currentValue ?? 0) : Number(body.currentValue);
+  if (existing) {
+    if (body.name === undefined) body.name = existing.name;
+    if (body.category === undefined) body.category = existing.category;
+  }
   if (!body.name || String(body.name).trim() === "") return "name is required";
   if (!body.category || String(body.category).trim() === "") return "category is required";
   if (![purchaseValue, currentValue].every((value) => Number.isFinite(value) && value >= 0)) return "asset values must be non-negative numbers";
@@ -303,7 +313,9 @@ router.post("/assets", authenticate, async (req: Request, res: Response) => {
 // PUT /api/operations/assets/:id
 router.put("/assets/:id", authenticate, async (req: Request, res: Response) => {
   try {
-    const validationError = validateAsset(req.body as Record<string, unknown>);
+    const existing = await prisma.assetItem.findUnique({ where: { id: req.params.id as string }, select: { purchaseValue: true, currentValue: true, name: true, category: true } });
+    if (!existing) return res.status(404).json({ error: "Asset not found" });
+    const validationError = validateAsset(req.body as Record<string, unknown>, existing);
     if (validationError) return res.status(400).json({ error: validationError });
     const { name, category, status, location, projectId, serialNo, remarks } = req.body;
     const asset = await prisma.assetItem.update({
@@ -311,8 +323,8 @@ router.put("/assets/:id", authenticate, async (req: Request, res: Response) => {
       data: {
         name, category, status, location, projectId: projectId || undefined, serialNo, remarks,
         purchaseDate: req.body.purchaseDate ? new Date(req.body.purchaseDate) : undefined,
-        purchaseValue: Number(req.body.purchaseValue || 0),
-        currentValue: Number(req.body.currentValue || 0),
+        purchaseValue: req.body.purchaseValue === undefined || req.body.purchaseValue === "" ? existing.purchaseValue : Number(req.body.purchaseValue),
+        currentValue: req.body.currentValue === undefined || req.body.currentValue === "" ? existing.currentValue : Number(req.body.currentValue),
       },
     });
     res.json({ success: true, data: asset });
