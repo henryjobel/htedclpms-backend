@@ -620,6 +620,7 @@ model Voucher {
   amount      Float
   description String?
   status      String      @default("pending")
+  paymentMethod String?
   createdBy   User        @relation(fields: [userId], references: [id])
   userId      String
   voucherDate DateTime    @default(now())
