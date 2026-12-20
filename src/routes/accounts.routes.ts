@@ -938,19 +938,18 @@ router.get("/cash-flow", authenticate, async (_req: Request, res: Response) => {
 // GET /api/accounts/dashboard-summary
 router.get("/dashboard-summary", authenticate, async (_req: Request, res: Response) => {
   try {
-    const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders, sales, vouchers] = await Promise.all([
-      prisma.project.findMany({ include: { projectExpenses: true, installments: true } }),
-      prisma.installment.findMany({ include: { schedule: true } }),
-      prisma.bill.findMany({ where: { status: "unpaid" } }),
-      prisma.product.findMany({ where: { isActive: true } }),
+    const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders, sales, vouchers, paidBills] = await Promise.all([
+      prisma.project.findMany({ select: { status: true, budget: true, projectExpenses: { select: { amount: true } } } }),
+      prisma.installment.findMany({ select: { schedule: true } }),
+      prisma.bill.findMany({ where: { status: "unpaid" }, select: { amount: true } }),
+      prisma.product.findMany({ where: { isActive: true }, select: { stock: true, minStock: true } }),
       prisma.materialRequisition.count({ where: { status: "PENDING" } }),
       prisma.rFQ.count({ where: { status: "PENDING" } }),
       prisma.purchaseOrder.count({ where: { status: { in: ["DRAFT", "SENT"] } } }),
-      prisma.propertySale.findMany(),
-      prisma.voucher.findMany({ where: { status: { in: ["approved", "APPROVED"] } } }),
+      prisma.propertySale.findMany({ select: { paidAmount: true, dueAmount: true } }),
+      prisma.voucher.findMany({ where: { status: { in: ["approved", "APPROVED"] } }, select: { type: true, amount: true } }),
+      prisma.bill.findMany({ where: { status: "paid" } }),
     ]);
-
-    const paidBills = await prisma.bill.findMany({ where: { status: "paid" } });
 
     const salesCollected = sales.reduce((a, s2) => a + s2.paidAmount, 0);
     const receiptVouchers = vouchers.filter((v) => v.type === "RECEIPT").reduce((a, v) => a + v.amount, 0);
