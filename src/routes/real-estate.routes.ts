@@ -255,6 +255,86 @@ router.delete("/roads/:id", authenticate, async (req: Request, res: Response) =>
   }
 });
 
+const UNIT_TYPES = ["FLAT", "LAND", "SHOP", "OFFICE"];
+const UNIT_STATUSES = ["AVAILABLE", "BOOKED", "SOLD", "HOLD"];
+
+// Whitelist + validate a unit payload. `existing` is set on update so a
+// projectId change can be checked against the target project (existence,
+// block/road ownership, duplicate unitNo) instead of failing as a raw 500.
+async function buildUnitData(body: Record<string, unknown>, existing?: { id: string; projectId: string; blockId: string | null; roadId: string | null }) {
+  const data: Record<string, unknown> = {};
+  const projectId = body.projectId !== undefined ? String(body.projectId || "") : existing?.projectId;
+  if (!projectId) throw Object.assign(new Error("projectId is required"), { status: 400 });
+  const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+  if (!project) throw Object.assign(new Error("Project not found"), { status: 400 });
+  data.projectId = projectId;
+
+  if (body.unitNo !== undefined || !existing) {
+    const unitNo = String(body.unitNo ?? "").trim();
+    if (!unitNo) throw Object.assign(new Error("unitNo is required"), { status: 400 });
+    data.unitNo = unitNo;
+  }
+  if (body.type !== undefined || !existing) {
+    const type = String(body.type ?? "FLAT");
+    if (!UNIT_TYPES.includes(type)) throw Object.assign(new Error(`type must be one of ${UNIT_TYPES.join(", ")}`), { status: 400 });
+    data.type = type;
+  }
+  if (body.status !== undefined) {
+    const status = String(body.status);
+    if (!UNIT_STATUSES.includes(status)) throw Object.assign(new Error(`status must be one of ${UNIT_STATUSES.join(", ")}`), { status: 400 });
+    data.status = status;
+  }
+  for (const key of ["size", "price"] as const) {
+    if (body[key] !== undefined) {
+      if (body[key] === null || body[key] === "") {
+        data[key] = key === "size" ? null : 0;
+      } else {
+        const value = Number(body[key]);
+        if (!Number.isFinite(value) || value < 0) throw Object.assign(new Error(`${key} must be a non-negative number`), { status: 400 });
+        data[key] = value;
+      }
+    }
+  }
+  for (const key of ["sizeUnit", "facing", "description"] as const) {
+    if (body[key] !== undefined) data[key] = body[key] === null || body[key] === "" ? null : String(body[key]);
+  }
+
+  // Block/road must belong to the (possibly new) project. When the project
+  // changes and no block/road is supplied, drop the old project's links
+  // rather than leaving the unit pointing at another project's block/road.
+  const projectChanged = existing !== undefined && projectId !== existing.projectId;
+  for (const key of ["blockId", "roadId"] as const) {
+    if (body[key] !== undefined) {
+      const value = body[key] ? String(body[key]) : null;
+      if (value) {
+        const row = key === "blockId"
+          ? await prisma.propertyBlock.findUnique({ where: { id: value }, select: { projectId: true } })
+          : await prisma.propertyRoad.findUnique({ where: { id: value }, select: { projectId: true } });
+        const label = key === "blockId" ? "Block" : "Road";
+        if (!row) throw Object.assign(new Error(`${label} not found`), { status: 400 });
+        if (row.projectId !== projectId) throw Object.assign(new Error(`${label} does not belong to the selected project`), { status: 400 });
+      }
+      data[key] = value;
+    } else if (projectChanged) {
+      data[key] = null;
+    }
+  }
+
+  const unitNo = (data.unitNo as string | undefined) ?? undefined;
+  if (unitNo !== undefined || projectChanged) {
+    const clash = await prisma.propertyUnit.findFirst({
+      where: {
+        projectId,
+        unitNo: unitNo ?? (await prisma.propertyUnit.findUnique({ where: { id: existing!.id }, select: { unitNo: true } }))?.unitNo,
+        ...(existing ? { id: { not: existing.id } } : {}),
+      },
+      select: { id: true },
+    });
+    if (clash) throw Object.assign(new Error("A unit with this unitNo already exists in the selected project"), { status: 409 });
+  }
+  return data;
+}
+
 // GET /api/real-estate/units
 router.get("/units", authenticate, async (req: Request, res: Response) => {
   try {
@@ -267,9 +347,9 @@ router.get("/units", authenticate, async (req: Request, res: Response) => {
     const units = await prisma.propertyUnit.findMany({
       where,
       include: {
-        project: { select: { name: true } },
-        block: { select: { name: true } },
-        road: { select: { name: true } },
+        project: { select: { id: true, name: true } },
+        block: { select: { id: true, name: true } },
+        road: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: "desc" },
     });
@@ -281,22 +361,49 @@ router.get("/units", authenticate, async (req: Request, res: Response) => {
 
 router.post("/units", authenticate, async (req: Request, res: Response) => {
   try {
-    const unit = await prisma.propertyUnit.create({ data: req.body });
+    const data = await buildUnitData(req.body as Record<string, unknown>);
+    const unit = await prisma.propertyUnit.create({
+      data: data as never,
+      include: { project: { select: { id: true, name: true } } },
+    });
     res.status(201).json({ success: true, data: unit });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status((err as { status?: number }).status ?? 400).json({ error: (err as Error).message });
   }
 });
 
+// PUT /api/real-estate/units/:id — supports moving the unit to another
+// project via projectId; linked bookings/sales follow so their projectId
+// never disagrees with the unit's.
 router.put("/units/:id", authenticate, async (req: Request, res: Response) => {
   try {
-    const unit = await prisma.propertyUnit.update({
-      where: { id: req.params.id as string },
-      data: req.body,
+    const unitId = req.params.id as string;
+    const existing = await prisma.propertyUnit.findUnique({
+      where: { id: unitId },
+      select: { id: true, projectId: true, blockId: true, roadId: true },
+    });
+    if (!existing) return res.status(404).json({ error: "Unit not found" });
+
+    const data = await buildUnitData(req.body as Record<string, unknown>, existing);
+    const unit = await prisma.$transaction(async (tx) => {
+      const updated = await tx.propertyUnit.update({
+        where: { id: unitId },
+        data: data as never,
+        include: {
+          project: { select: { id: true, name: true } },
+          block: { select: { id: true, name: true } },
+          road: { select: { id: true, name: true } },
+        },
+      });
+      if (updated.projectId !== existing.projectId) {
+        await tx.propertyBooking.updateMany({ where: { unitId }, data: { projectId: updated.projectId } });
+        await tx.propertySale.updateMany({ where: { unitId }, data: { projectId: updated.projectId } });
+      }
+      return updated;
     });
     res.json({ success: true, data: unit });
-  } catch {
-    res.status(500).json({ error: "Server error" });
+  } catch (err: unknown) {
+    res.status((err as { status?: number }).status ?? 400).json({ error: (err as Error).message });
   }
 });
 

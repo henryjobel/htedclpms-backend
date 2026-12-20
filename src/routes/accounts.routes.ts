@@ -363,8 +363,11 @@ router.patch("/vouchers/:id/approve", authenticate, async (req: AuthRequest, res
     const existingVoucher = await prisma.voucher.findUnique({ where: { id: voucherId } });
     if (!existingVoucher) return res.status(404).json({ error: "Voucher not found" });
 
-    if (existingVoucher.status === "approved") {
+    if (String(existingVoucher.status).toLowerCase() === "approved") {
       return res.json({ success: true, data: existingVoucher });
+    }
+    if (String(existingVoucher.status).toLowerCase() !== "pending") {
+      return res.status(409).json({ error: `Only a pending voucher can be approved (current status: ${existingVoucher.status})` });
     }
 
     const eligibleRoles = await getEligibleApprovalRoles("VOUCHER", existingVoucher.amount);
@@ -393,6 +396,153 @@ router.patch("/vouchers/:id/approve", authenticate, async (req: AuthRequest, res
     res.status(500).json({ error: "Server error" });
   }
 });
+
+// PUT|PATCH /api/accounts/vouchers/:id — edit a PENDING voucher only.
+// Approved vouchers are posted to the ledger and must not change; editing
+// one is rejected with 409. Ledger entries are rebuilt and any BOQ cost
+// linkage is reversed/re-applied so totals stay in sync. voucherNo, status
+// and creator are immutable here (approval goes through /approve).
+async function updateVoucher(req: AuthRequest, res: Response) {
+  try {
+    const voucherId = req.params.id as string;
+    const existing = await prisma.voucher.findUnique({
+      where: { id: voucherId },
+      include: { ledgerEntries: true },
+    });
+    if (!existing) return res.status(404).json({ error: "Voucher not found" });
+    if (String(existing.status).toLowerCase() === "approved") {
+      return res.status(409).json({ error: "Approved voucher cannot be edited" });
+    }
+    if (String(existing.status).toLowerCase() !== "pending") {
+      return res.status(409).json({ error: `Only a pending voucher can be edited (current status: ${existing.status})` });
+    }
+
+    const body = req.body ?? {};
+    const allowedVoucherTypes = ["RECEIPT", "PAYMENT", "CONTRA", "JOURNAL", "ADJUSTMENT"];
+    const type = body.type !== undefined ? String(body.type) : existing.type;
+    if (!allowedVoucherTypes.includes(type)) throw new Error("Invalid voucher type");
+
+    const amount = body.amount !== undefined ? Number(body.amount) : existing.amount;
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error("Voucher amount must be greater than zero");
+
+    const allowedPaymentMethods = ["CASH", "BANK", "BKASH", "NAGAD", "CHEQUE"];
+    const paymentMethod = body.paymentMethod !== undefined ? (body.paymentMethod || null) : existing.paymentMethod;
+    if (paymentMethod && !allowedPaymentMethods.includes(String(paymentMethod))) {
+      throw new Error("Invalid payment method");
+    }
+
+    const voucherDate = body.voucherDate !== undefined
+      ? (body.voucherDate ? new Date(body.voucherDate) : existing.voucherDate)
+      : existing.voucherDate;
+    if (Number.isNaN(voucherDate.getTime())) throw new Error("Invalid voucher date");
+
+    const projectId = body.projectId !== undefined ? (body.projectId || null) : existing.projectId;
+    if (projectId) {
+      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+      if (!project) throw new Error("Project not found");
+    }
+    const description = body.description !== undefined ? (body.description || null) : existing.description;
+
+    let boqItemId = body.boqItemId !== undefined ? (body.boqItemId || null) : existing.boqItemId;
+    if (boqItemId && ["RECEIPT", "CONTRA"].includes(type)) {
+      if (body.boqItemId !== undefined) throw new Error("Only construction expense vouchers can be linked to a BOQ item");
+      boqItemId = null; // type changed away from expense: drop the stale link
+    }
+    const boqCostType = boqItemId
+      ? ((body.boqCostType ?? existing.boqCostType) === "labor" ? "labor" : "material")
+      : null;
+    if (boqItemId) {
+      const boqItem = await prisma.bOQItem.findUnique({ where: { id: boqItemId } });
+      if (!boqItem) throw new Error("BOQ item not found");
+      if (!projectId || boqItem.projectId !== projectId) {
+        throw new Error("BOQ item must belong to the selected project");
+      }
+    }
+
+    // Reuse the existing debit/credit accounts when the type is unchanged
+    // and the caller did not pick new ones; a type change re-infers defaults.
+    const typeUnchanged = type === existing.type;
+    const debitAccountId = body.debitAccountId
+      || (typeUnchanged ? existing.ledgerEntries.find((e) => e.debit > 0)?.accountId : undefined);
+    const creditAccountId = body.creditAccountId
+      || (typeUnchanged ? existing.ledgerEntries.find((e) => e.credit > 0)?.accountId : undefined);
+    if (debitAccountId && creditAccountId && debitAccountId === creditAccountId) {
+      throw new Error("Debit and credit accounts must be different");
+    }
+    for (const accountId of [debitAccountId, creditAccountId]) {
+      if (accountId) {
+        const account = await prisma.account.findUnique({ where: { id: accountId } });
+        if (!account || !account.isActive) throw new Error("Debit/credit account not found or inactive");
+      }
+    }
+
+    const ledgerEntries = await buildVoucherLedgerEntries({
+      type,
+      projectId: projectId ?? undefined,
+      amount,
+      description: description ?? undefined,
+      entries: body.entries,
+      voucherDate,
+      debitAccountId,
+      creditAccountId,
+    });
+
+    const expenseTypes = ["PAYMENT", "JOURNAL", "ADJUSTMENT"];
+    const voucher = await prisma.$transaction(async (tx) => {
+      if (existing.boqItemId && expenseTypes.includes(existing.type)) {
+        await tx.bOQItem.update({
+          where: { id: existing.boqItemId },
+          data: {
+            [existing.boqCostType === "labor" ? "laborCost" : "materialCost"]: { decrement: existing.amount },
+            totalCost: { decrement: existing.amount },
+          },
+        });
+      }
+      await tx.ledgerEntry.deleteMany({ where: { voucherId } });
+      const updated = await tx.voucher.update({
+        where: { id: voucherId },
+        data: {
+          type: type as never,
+          projectId,
+          boqItemId,
+          boqCostType,
+          amount,
+          description,
+          voucherDate,
+          paymentMethod,
+        },
+      });
+      await tx.ledgerEntry.createMany({
+        data: ledgerEntries.map((entry) => ({ ...entry, voucherId })),
+      });
+      if (boqItemId && expenseTypes.includes(type)) {
+        await tx.bOQItem.update({
+          where: { id: boqItemId },
+          data: {
+            [boqCostType === "labor" ? "laborCost" : "materialCost"]: { increment: amount },
+            totalCost: { increment: amount },
+          },
+        });
+      }
+      return updated;
+    });
+
+    const full = await prisma.voucher.findUnique({
+      where: { id: voucher.id },
+      include: {
+        project: { select: { name: true } },
+        createdBy: { select: { name: true } },
+        boqItem: { select: { id: true, description: true, phase: true, subcategory: true } },
+        ledgerEntries: { include: { account: true } },
+      },
+    });
+    res.json({ success: true, data: full });
+  } catch (err: unknown) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+}
+router.put("/vouchers/:id", authenticate, updateVoucher);
+router.patch("/vouchers/:id", authenticate, updateVoucher);
 
 // GET /api/accounts/approval-logs
 router.get("/approval-logs", authenticate, async (req: Request, res: Response) => {
