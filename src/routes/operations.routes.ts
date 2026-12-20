@@ -284,9 +284,10 @@ router.post("/assets", authenticate, async (req: Request, res: Response) => {
   try {
     const validationError = validateAsset(req.body as Record<string, unknown>);
     if (validationError) return res.status(400).json({ error: validationError });
+    const { name, category, status, location, projectId, serialNo, remarks } = req.body;
     const asset = await prisma.assetItem.create({
       data: {
-        ...req.body,
+        name, category, status, location, projectId: projectId || undefined, serialNo, remarks,
         assetCode: `AST-${Date.now()}`,
         purchaseDate: req.body.purchaseDate ? new Date(req.body.purchaseDate) : undefined,
         purchaseValue: Number(req.body.purchaseValue || 0),
@@ -304,18 +305,19 @@ router.put("/assets/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const validationError = validateAsset(req.body as Record<string, unknown>);
     if (validationError) return res.status(400).json({ error: validationError });
+    const { name, category, status, location, projectId, serialNo, remarks } = req.body;
     const asset = await prisma.assetItem.update({
       where: { id: req.params.id as string },
       data: {
-        ...req.body,
+        name, category, status, location, projectId: projectId || undefined, serialNo, remarks,
         purchaseDate: req.body.purchaseDate ? new Date(req.body.purchaseDate) : undefined,
         purchaseValue: Number(req.body.purchaseValue || 0),
         currentValue: Number(req.body.currentValue || 0),
       },
     });
     res.json({ success: true, data: asset });
-  } catch {
-    res.status(500).json({ error: "Server error" });
+  } catch (err: unknown) {
+    res.status(400).json({ error: (err as Error).message });
   }
 });
 

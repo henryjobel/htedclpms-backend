@@ -269,6 +269,7 @@ router.post("/vouchers", authenticate, async (req: AuthRequest, res: Response) =
       creditAccountId,
       boqItemId,
       boqCostType,
+      paymentMethod,
     } = req.body;
     const allowedVoucherTypes = ["RECEIPT", "PAYMENT", "CONTRA", "JOURNAL", "ADJUSTMENT"];
     const voucherNo = await generateVoucherNo(type);
@@ -279,6 +280,22 @@ router.post("/vouchers", authenticate, async (req: AuthRequest, res: Response) =
     }
     if (!Number.isFinite(voucherAmount) || voucherAmount <= 0) {
       throw new Error("Voucher amount must be greater than zero");
+    }
+    const allowedPaymentMethods = ["CASH", "BANK", "BKASH", "NAGAD", "CHEQUE"];
+    if (paymentMethod && !allowedPaymentMethods.includes(String(paymentMethod))) {
+      throw new Error("Invalid payment method");
+    }
+    if (voucherDate && Number.isNaN(new Date(voucherDate).getTime())) {
+      throw new Error("Invalid voucher date");
+    }
+    if (debitAccountId && creditAccountId && debitAccountId === creditAccountId) {
+      throw new Error("Debit and credit accounts must be different");
+    }
+    for (const accountId of [debitAccountId, creditAccountId]) {
+      if (accountId) {
+        const account = await prisma.account.findUnique({ where: { id: accountId } });
+        if (!account || !account.isActive) throw new Error("Debit/credit account not found or inactive");
+      }
     }
 
     if (boqItemId && ["RECEIPT", "CONTRA"].includes(type)) {
@@ -315,7 +332,8 @@ router.post("/vouchers", authenticate, async (req: AuthRequest, res: Response) =
         description,
         voucherDate: voucherDate ? new Date(voucherDate) : undefined,
         userId: req.user!.id,
-        status: projectId ? "approved" : undefined,
+        status: "pending",
+        paymentMethod: paymentMethod || undefined,
         ledgerEntries: { create: ledgerEntries },
       },
       include: { ledgerEntries: { include: { account: true } } },
