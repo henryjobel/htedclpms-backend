@@ -569,10 +569,19 @@ router.post("/sales", authenticate, async (req: Request, res: Response) => {
   try {
     const saleNo = `SAL-${Date.now()}`;
     const saleAmount = Number(req.body.saleAmount || 0);
-    const paidAmount = Number(req.body.paidAmount || 0);
+    const downPayment = Number(req.body.downPayment || 0);
+    const paidAmount = req.body.paidAmount !== undefined ? Number(req.body.paidAmount || 0) : downPayment;
+    if (downPayment < 0 || downPayment > saleAmount) {
+      return res.status(400).json({ error: "Down payment must be between 0 and sale amount" });
+    }
     if (paidAmount > saleAmount) {
       return res.status(400).json({ error: "Paid amount cannot exceed sale amount" });
     }
+    req.body.downPayment = downPayment;
+    if (req.body.installmentCount !== undefined && req.body.installmentCount !== null && req.body.installmentCount !== "")
+      req.body.installmentCount = Number(req.body.installmentCount); else delete req.body.installmentCount;
+    if (req.body.installmentAmount !== undefined && req.body.installmentAmount !== null && req.body.installmentAmount !== "")
+      req.body.installmentAmount = Number(req.body.installmentAmount); else delete req.body.installmentAmount;
 
     const sale = await prisma.propertySale.create({
       data: {

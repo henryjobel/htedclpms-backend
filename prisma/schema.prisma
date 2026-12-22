@@ -97,6 +97,7 @@ model Project {
   sites              ProjectSite[]
   ganttTasks         GanttTask[]
   designRecords      ProjectDesignRecord[]
+  projectParties     ProjectParty[]
 }
 
 enum ProjectStatus {
@@ -373,6 +374,11 @@ model PropertySale {
   customerEmail String?
   saleDate      DateTime         @default(now())
   saleAmount    Float
+  downPayment   Float            @default(0)
+  installmentCount Int?
+  installmentAmount Float?
+  customerAddress String?
+  customerNid   String?
   paidAmount    Float            @default(0)
   dueAmount     Float            @default(0)
   status        PropertySaleStatus @default(PARTIAL)
@@ -688,6 +694,9 @@ model Installment {
   project     Project           @relation(fields: [projectId], references: [id])
   projectId   String
   unit        String
+  saleId      String?
+  unitId      String?
+  downPayment Float            @default(0)
   totalAmount Float
   paid        Float             @default(0)
   status      InstallmentStatus @default(ACTIVE)
@@ -1086,4 +1095,29 @@ model GanttTask {
   sortOrder    Int      @default(0)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+}
+
+
+// Project team / directory link: contractor, consultant, engineer,
+// accountant, supplier etc. working on a project (Henry 2026-12-22).
+model ProjectParty {
+  id            String   @id @default(cuid()) @map("_id")
+  project       Project  @relation(fields: [projectId], references: [id])
+  projectId     String
+  partyType     String   // CONTRACTOR | CONSULTANT | ENGINEER | ACCOUNTANT | SUPPLIER | OTHER
+  partyId       String?  // id in Contractor/DesignConsultant/Supplier directory, if any
+  name          String
+  company       String?
+  role          String?
+  phone         String?
+  email         String?
+  address       String?
+  contractValue Float    @default(0)
+  paidAmount    Float    @default(0)
+  startDate     DateTime?
+  endDate       DateTime?
+  status        String   @default("active")
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
