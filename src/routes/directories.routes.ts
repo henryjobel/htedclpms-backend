@@ -33,7 +33,17 @@ router.get("/", authenticate, async (_req: Request, res: Response) => {
       prisma.supplier.findMany({ where: { isActive: true }, orderBy: { name: "asc" } }),
       prisma.projectParty.findMany({ where: { status: "active" }, include: { project: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } }),
     ]);
-    res.json({ success: true, data: { contractors, consultants, suppliers, parties } });
+    const partyProjects = (type: string, row: { id: string; name: string }) =>
+      parties.filter((pt: any) => pt.partyType === type && (pt.partyId === row.id || pt.name.trim().toLowerCase() === row.name.trim().toLowerCase()))
+        .map((pt: any) => pt.project?.name).filter(Boolean) as string[];
+    const withProjects = (rows: any[], type: string, own: (r: any) => (string | undefined)[]) =>
+      rows.map((r) => ({ ...r, projects: [...new Set([...own(r).filter(Boolean) as string[], ...partyProjects(type, r)])] }));
+    res.json({ success: true, data: {
+      contractors: withProjects(contractors, "CONTRACTOR", (r) => r.assignments.map((a: any) => a.project?.name)),
+      consultants: withProjects(consultants, "CONSULTANT", (r) => r.designRecords.map((d: any) => d.project?.name)),
+      suppliers: withProjects(suppliers, "SUPPLIER", () => []),
+      parties,
+    } });
   } catch (e) { res.status(500).json({ error: (e as Error).message }); }
 });
 
@@ -111,8 +121,12 @@ router.get("/project-overview/:projectId", authenticate, async (req: Request, re
       sellValue: sales.reduce((a, s) => a + s.saleAmount, 0),
       collected: sales.reduce((a, s) => a + s.paidAmount, 0),
       due: sales.reduce((a, s) => a + s.dueAmount, 0),
-      partyContract: parties.reduce((a, p) => a + p.contractValue, 0) + contractorAssigns.reduce((a, c) => a + c.contractValue, 0),
-      partyPaid: parties.reduce((a, p) => a + p.paidAmount, 0) + contractorAssigns.reduce((a, c) => a + c.paid, 0),
+      partyContract: parties.reduce((a, p) => a + p.contractValue, 0) + contractorAssigns.reduce((a, c) => a + c.contractValue, 0)
+        + designRecords.reduce((a, d) => a + (d.feeAmount || 0), 0),
+      partyPaid: parties.reduce((a, p) => a + p.paidAmount, 0) + contractorAssigns.reduce((a, c) => a + c.paid, 0)
+        + designRecords.reduce((a, d) => a + (d.paidAmount || 0), 0),
+      consultantContract: designRecords.reduce((a, d) => a + (d.feeAmount || 0), 0),
+      consultantPaid: designRecords.reduce((a, d) => a + (d.paidAmount || 0), 0),
       expenseTotal: expenses.reduce((a, e) => a + e.amount, 0),
       billTotal: bills.reduce((a, b) => a + b.amount, 0),
     };
