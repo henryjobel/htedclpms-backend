@@ -30,7 +30,10 @@ router.get("/", authenticate, async (_req: Request, res: Response) => {
     const [contractors, consultants, suppliers, parties] = await Promise.all([
       prisma.contractor.findMany({ where: { isActive: true }, include: { assignments: { include: { project: { select: { id: true, name: true } } } } }, orderBy: { name: "asc" } }),
       prisma.designConsultant.findMany({ where: { isActive: true }, include: { designRecords: { include: { project: { select: { id: true, name: true } } } } }, orderBy: { name: "asc" } }),
-      prisma.supplier.findMany({ where: { isActive: true }, orderBy: { name: "asc" } }),
+      prisma.supplier.findMany({ where: { isActive: true }, include: {
+        purchaseOrders: { select: { project: { select: { id: true, name: true } } } },
+        bills: { select: { project: { select: { id: true, name: true } } } },
+      }, orderBy: { name: "asc" } }),
       prisma.projectParty.findMany({ where: { status: "active" }, include: { project: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } }),
     ]);
     const partyProjects = (type: string, row: { id: string; name: string }) =>
@@ -41,7 +44,10 @@ router.get("/", authenticate, async (_req: Request, res: Response) => {
     res.json({ success: true, data: {
       contractors: withProjects(contractors, "CONTRACTOR", (r) => r.assignments.map((a: any) => a.project?.name)),
       consultants: withProjects(consultants, "CONSULTANT", (r) => r.designRecords.map((d: any) => d.project?.name)),
-      suppliers: withProjects(suppliers, "SUPPLIER", () => []),
+      suppliers: withProjects(suppliers, "SUPPLIER", (r) => [
+        ...r.purchaseOrders.map((po: any) => po.project?.name),
+        ...r.bills.map((b: any) => b.project?.name),
+      ]),
       parties,
     } });
   } catch (e) { res.status(500).json({ error: (e as Error).message }); }
