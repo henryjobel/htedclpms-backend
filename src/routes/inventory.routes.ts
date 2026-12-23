@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate, AuthRequest } from "../middleware/auth";
+import { sendEmail, SmtpNotConfiguredError } from "../lib/mailer";
 
 const router = Router();
 
@@ -62,7 +63,7 @@ router.get("/products", authenticate, async (req: Request, res: Response) => {
 
     const products = await prisma.product.findMany({
       where,
-      include: { supplier: { select: { name: true } } },
+      include: { supplier: { select: { name: true, email: true } } },
       orderBy: { name: "asc" },
     });
 
@@ -124,6 +125,36 @@ router.post("/products/:id/adjustment", authenticate, async (req: Request, res: 
     res.json({ success: true, message: "Stock adjusted", newStock });
   } catch {
     res.status(500).json({ error: "Server error" });
+  }
+});
+
+// POST /api/inventory/products/:id/order-email
+router.post("/products/:id/order-email", authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const productId = req.params.id as string;
+    const type = String(req.body?.type || "").trim();
+    const to = String(req.body?.to || "").trim();
+    const subject = String(req.body?.subject || "").trim();
+    const message = String(req.body?.message || "").trim();
+
+    if (!["order", "cancel"].includes(type)) return res.status(400).json({ error: "type must be order or cancel" });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return res.status(400).json({ error: "A valid supplier email is required" });
+    if (!subject || subject.length > 200) return res.status(400).json({ error: "Subject is required and must be 200 characters or less" });
+    if (!message || message.length > 10000) return res.status(400).json({ error: "Message is required and must be 10000 characters or less" });
+
+    const product = await prisma.product.findFirst({ where: { id: productId, isActive: true } });
+    if (!product) return res.status(404).json({ error: "Product not found" });
+
+    const info = await sendEmail({ to, subject, text: message, replyTo: req.user?.email });
+    res.json({
+      success: true,
+      message: type === "cancel" ? "Cancel order email sent" : "Order email sent",
+      data: { productId: product.id, type, to, messageId: info.messageId },
+    });
+  } catch (err) {
+    if (err instanceof SmtpNotConfiguredError) return res.status(503).json({ error: err.message });
+    console.error("Inventory order email failed", err);
+    res.status(502).json({ error: "Email could not be sent. Please check SMTP settings and try again." });
   }
 });
 
