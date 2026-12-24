@@ -694,10 +694,11 @@ router.post("/installments/:id/pay", authenticate, async (req: Request, res: Res
         include: { project: { select: { id: true } } },
       });
       // Keep the linked sale in sync so due actually decreases.
-      const sale = await tx.propertySale.findFirst({
-        where: { projectId: installment.projectId, customerName: installment.client, unit: { unitNo: installment.unit } },
-        orderBy: { saleDate: "desc" },
-      });
+      const sale = (installment.saleId ? await tx.propertySale.findUnique({ where: { id: installment.saleId } }) : null)
+        || await tx.propertySale.findFirst({
+          where: { projectId: installment.projectId, customerName: installment.client, unit: { unitNo: installment.unit } },
+          orderBy: { saleDate: "desc" },
+        });
       if (sale) {
         const paidAmount = Math.min(sale.paidAmount + paymentAmount, sale.saleAmount);
         await tx.propertySale.update({
