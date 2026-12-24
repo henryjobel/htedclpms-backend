@@ -264,6 +264,58 @@ const UNIT_TRANSITIONS: Record<string, string[]> = {
   HANDED_OVER: ["SOLD"],
   HOLD: ["AVAILABLE"],
 };
+
+// Allocate a payment delta across a sale's installment schedule:
+// positive = oldest-first (partial supported), negative = reverse newest-first.
+async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number) {
+  if (!delta) return;
+  const plan = await tx.installment.findFirst({
+    where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
+    include: { schedule: { orderBy: { dueDate: "asc" } } }, orderBy: { createdAt: "desc" },
+  });
+  if (!plan) return;
+  let left = Math.abs(delta);
+  const rows = delta > 0 ? plan.schedule : [...plan.schedule].reverse();
+  for (const row of rows) {
+    if (left <= 0) break;
+    if (delta > 0) {
+      const remaining = row.amount - row.paidAmount;
+      if (remaining <= 0) continue;
+      const take = Math.min(remaining, left); left -= take;
+      const newPaid = row.paidAmount + take;
+      await tx.installmentSchedule.update({ where: { id: row.id },
+        data: { paidAmount: newPaid, paidDate: new Date(), status: newPaid >= row.amount ? "paid" : "partial" } });
+    } else {
+      if (row.paidAmount <= 0) continue;
+      const take = Math.min(row.paidAmount, left); left -= take;
+      const newPaid = row.paidAmount - take;
+      await tx.installmentSchedule.update({ where: { id: row.id },
+        data: { paidAmount: newPaid, paidDate: newPaid > 0 ? row.paidDate : null, status: newPaid >= row.amount ? "paid" : newPaid > 0 ? "partial" : "unpaid" } });
+    }
+  }
+  const applied = Math.abs(delta) - left;
+  const planPaid = Math.max(0, Math.min(plan.totalAmount, plan.paid + (delta > 0 ? applied : -applied)));
+  await tx.installment.update({ where: { id: plan.id },
+    data: { paid: planPaid, status: planPaid >= plan.totalAmount ? "COMPLETED" : "ACTIVE",
+      ...(sale.customerPhone ? { clientPhone: sale.customerPhone } : {}),
+      ...(sale.customerName ? { client: sale.customerName } : {}) } });
+}
+
+// Heal plans where Paid Amount was edited before allocation existed:
+// when plan total == saleAmount - downPayment, schedule paid should equal
+// paidAmount - downPayment. Allocate/reverse only the difference.
+async function reconcileSchedule(tx: any, sale: any) {
+  const plan = await tx.installment.findFirst({
+    where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
+    include: { schedule: true }, orderBy: { createdAt: "desc" },
+  });
+  if (!plan) return;
+  if (Math.abs((sale.saleAmount - plan.totalAmount) - (sale.downPayment || 0)) > 0.01) return;
+  const target = Math.max(0, Math.min(plan.totalAmount, sale.paidAmount - (sale.downPayment || 0)));
+  const current = plan.schedule.reduce((a: number, r: any) => a + r.paidAmount, 0);
+  if (Math.abs(target - current) > 0.01) await allocateToSchedule(tx, sale, target - current);
+}
+
 // Monthly schedule rows; last row absorbs rounding remainder.
 function buildSchedule(due: number, count: number, start: Date, per?: number) {
   const each = per && per > 0 ? per : due / count;
@@ -444,13 +496,26 @@ router.patch("/units/:id/status", authenticate, async (req: Request, res: Respon
 router.get("/overdue-installments", authenticate, async (_req: Request, res: Response) => {
   try {
     const now = new Date();
+    // Heal any plan whose Paid Amount edit was never allocated to kisti.
+    const saleIds = (await prisma.installment.findMany({ where: { saleId: { not: null } }, select: { saleId: true } }))
+      .map((x) => x.saleId).filter(Boolean) as string[];
+    if (saleIds.length) {
+      const sales = await prisma.propertySale.findMany({ where: { id: { in: saleIds } } });
+      for (const sale of sales) await prisma.$transaction(async (tx) => reconcileSchedule(tx, sale));
+    }
     const rows = await prisma.installmentSchedule.findMany({
       where: { dueDate: { lt: now }, status: { not: "paid" } },
       include: { installment: { include: { project: { select: { id: true, name: true } } } } },
       orderBy: { dueDate: "asc" },
     });
+    const phoneBySale = new Map<string, string>();
+    if (saleIds.length) {
+      const sales = await prisma.propertySale.findMany({ where: { id: { in: saleIds } }, select: { id: true, customerPhone: true, customerName: true } });
+      for (const sale of sales) if (sale.customerPhone) phoneBySale.set(sale.id, sale.customerPhone);
+    }
     const data = rows.filter((r) => r.amount > r.paidAmount).map((r) => ({
-      scheduleId: r.id, installmentId: r.installmentId, buyer: r.installment.client, phone: r.installment.clientPhone,
+      scheduleId: r.id, installmentId: r.installmentId, buyer: r.installment.client,
+      phone: r.installment.clientPhone || (r.installment.saleId ? phoneBySale.get(r.installment.saleId) : undefined) || null,
       project: r.installment.project?.name || null, flat: r.installment.unit, dueDate: r.dueDate,
       amount: r.amount, paidAmount: r.paidAmount, remaining: r.amount - r.paidAmount,
       daysOverdue: Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000),
@@ -736,16 +801,24 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Paid amount cannot exceed sale amount" });
     }
 
-    const sale = await prisma.propertySale.update({
-      where: { id: req.params.id as string },
-      data: {
-        ...req.body,
-        saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
-        saleAmount,
-        paidAmount,
-        dueAmount: saleAmount - paidAmount,
-        status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
-      },
+    const sale = await prisma.$transaction(async (tx) => {
+      const upd = await tx.propertySale.update({
+        where: { id: req.params.id as string },
+        data: {
+          ...req.body,
+          saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
+          saleAmount,
+          paidAmount,
+          dueAmount: saleAmount - paidAmount,
+          status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
+        },
+      });
+      // Paid Amount edit = collection: allocate delta to kisti schedule
+      // (oldest-first, partial ok; decrease reverses newest-first), then
+      // reconcile any older unallocated edit. Also sync buyer phone.
+      await allocateToSchedule(tx, upd, paidAmount - existing.paidAmount);
+      await reconcileSchedule(tx, upd);
+      return upd;
     });
 
     if (req.body.unitId && req.body.unitId !== existing.unitId) {
@@ -796,6 +869,28 @@ router.delete("/sales/:id", authenticate, async (req: Request, res: Response) =>
   } catch (err: unknown) {
     res.status(400).json({ error: (err as Error).message });
   }
+});
+
+
+// GET /api/real-estate/sales/:id/installment-plan — plan + schedule for modal
+router.get("/sales/:id/installment-plan", authenticate, async (req: Request, res: Response) => {
+  try {
+    const sale = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
+    if (!sale) return res.status(404).json({ error: "Sale not found" });
+    await prisma.$transaction(async (tx) => reconcileSchedule(tx, sale));
+    const plan = await prisma.installment.findFirst({
+      where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
+      include: { schedule: { orderBy: { dueDate: "asc" } }, project: { select: { name: true } } },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!plan) return res.json({ success: true, data: null });
+    const now = new Date();
+    res.json({ success: true, data: { ...plan,
+      clientPhone: plan.clientPhone || sale.customerPhone || null,
+      schedule: plan.schedule.map((r) => ({ ...r, remaining: Math.max(r.amount - r.paidAmount, 0),
+        overdue: r.status !== "paid" && r.dueDate < now,
+        daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0 })) } });
+  } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
 });
 
 // POST /api/real-estate/sales/:id/installment-plan
@@ -855,25 +950,7 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
         where: { id: sale.id },
         data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
       });
-      const plan = await tx.installment.findFirst({
-        where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
-        include: { schedule: { orderBy: { dueDate: "asc" } } }, orderBy: { createdAt: "desc" },
-      });
-      if (plan) {
-        let left = amount;
-        for (const row of plan.schedule) {
-          if (left <= 0) break;
-          const remaining = row.amount - row.paidAmount;
-          if (remaining <= 0) continue;
-          const take = Math.min(remaining, left); left -= take;
-          const newPaid = row.paidAmount + take;
-          await tx.installmentSchedule.update({ where: { id: row.id },
-            data: { paidAmount: newPaid, paidDate: new Date(), status: newPaid >= row.amount ? "paid" : "partial" } });
-        }
-        const planPaid = plan.paid + (amount - left);
-        await tx.installment.update({ where: { id: plan.id },
-          data: { paid: planPaid, status: planPaid >= plan.totalAmount ? "COMPLETED" : plan.status } });
-      }
+      await allocateToSchedule(tx, upd, amount);
       return upd;
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });
