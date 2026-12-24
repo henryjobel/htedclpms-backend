@@ -265,6 +265,29 @@ const UNIT_TRANSITIONS: Record<string, string[]> = {
   HOLD: ["AVAILABLE"],
 };
 
+
+// Buyer phone fallback: sale form may leave customerPhone empty while the
+// booking (or a prior installment plan for same buyer/unit) has it.
+async function resolveCustomerPhone(tx: any, opts: { customerPhone?: unknown; bookingId?: unknown; unitId?: unknown; customerName?: unknown }): Promise<string | null> {
+  const direct = typeof opts.customerPhone === "string" ? opts.customerPhone.trim() : "";
+  if (direct) return direct;
+  if (opts.bookingId) {
+    const b = await tx.propertyBooking.findUnique({ where: { id: String(opts.bookingId) }, select: { customerPhone: true } });
+    if (b?.customerPhone?.trim()) return b.customerPhone.trim();
+  }
+  if (opts.unitId) {
+    const b = await tx.propertyBooking.findFirst({ where: { unitId: String(opts.unitId), customerPhone: { not: null } }, orderBy: { bookingDate: "desc" }, select: { customerPhone: true } });
+    if (b?.customerPhone?.trim()) return b.customerPhone.trim();
+    const plan = await tx.installment.findFirst({ where: { unitId: String(opts.unitId), clientPhone: { not: null } }, orderBy: { createdAt: "desc" }, select: { clientPhone: true } });
+    if (plan?.clientPhone?.trim()) return plan.clientPhone.trim();
+  }
+  if (opts.customerName) {
+    const b = await tx.propertyBooking.findFirst({ where: { customerName: String(opts.customerName), customerPhone: { not: null } }, orderBy: { bookingDate: "desc" }, select: { customerPhone: true } });
+    if (b?.customerPhone?.trim()) return b.customerPhone.trim();
+  }
+  return null;
+}
+
 // Allocate a payment delta across a sale's installment schedule:
 // positive = oldest-first (partial supported), negative = reverse newest-first.
 async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number) {
@@ -510,8 +533,16 @@ router.get("/overdue-installments", authenticate, async (_req: Request, res: Res
     });
     const phoneBySale = new Map<string, string>();
     if (saleIds.length) {
-      const sales = await prisma.propertySale.findMany({ where: { id: { in: saleIds } }, select: { id: true, customerPhone: true, customerName: true } });
-      for (const sale of sales) if (sale.customerPhone) phoneBySale.set(sale.id, sale.customerPhone);
+      const sales = await prisma.propertySale.findMany({ where: { id: { in: saleIds } }, select: { id: true, customerPhone: true, customerName: true, bookingId: true, unitId: true } });
+      for (const sale of sales) {
+        const phone = sale.customerPhone?.trim() || await resolveCustomerPhone(prisma, sale);
+        if (phone) {
+          phoneBySale.set(sale.id, phone);
+          // Heal stored sale + plan so phone shows everywhere, not only overdue.
+          if (!sale.customerPhone?.trim()) await prisma.propertySale.update({ where: { id: sale.id }, data: { customerPhone: phone } });
+          await prisma.installment.updateMany({ where: { saleId: sale.id, OR: [{ clientPhone: null }, { clientPhone: "" }] }, data: { clientPhone: phone } });
+        }
+      }
     }
     const data = rows.filter((r) => r.amount > r.paidAmount).map((r) => ({
       scheduleId: r.id, installmentId: r.installmentId, buyer: r.installment.client,
@@ -750,6 +781,7 @@ router.post("/sales", authenticate, async (req: Request, res: Response) => {
 
     const { installmentStartDate, ...saleBody } = req.body;
     const sale = await prisma.$transaction(async (tx) => {
+      saleBody.customerPhone = await resolveCustomerPhone(tx, saleBody);
       const created = await tx.propertySale.create({
         data: {
           ...saleBody,
@@ -802,6 +834,12 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
     }
 
     const sale = await prisma.$transaction(async (tx) => {
+      req.body.customerPhone = await resolveCustomerPhone(tx, {
+        customerPhone: req.body.customerPhone || existing.customerPhone,
+        bookingId: req.body.bookingId || existing.bookingId,
+        unitId: req.body.unitId || existing.unitId,
+        customerName: req.body.customerName || existing.customerName,
+      });
       const upd = await tx.propertySale.update({
         where: { id: req.params.id as string },
         data: {
@@ -818,6 +856,7 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
       // reconcile any older unallocated edit. Also sync buyer phone.
       await allocateToSchedule(tx, upd, paidAmount - existing.paidAmount);
       await reconcileSchedule(tx, upd);
+      if (upd.customerPhone) await tx.installment.updateMany({ where: { saleId: upd.id }, data: { clientPhone: upd.customerPhone } });
       return upd;
     });
 
@@ -886,7 +925,7 @@ router.get("/sales/:id/installment-plan", authenticate, async (req: Request, res
     if (!plan) return res.json({ success: true, data: null });
     const now = new Date();
     res.json({ success: true, data: { ...plan,
-      clientPhone: plan.clientPhone || sale.customerPhone || null,
+      clientPhone: plan.clientPhone || sale.customerPhone || await resolveCustomerPhone(prisma, sale),
       schedule: plan.schedule.map((r) => ({ ...r, remaining: Math.max(r.amount - r.paidAmount, 0),
         overdue: r.status !== "paid" && r.dueDate < now,
         daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0 })) } });
@@ -916,7 +955,7 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
     const installment = await prisma.installment.create({
       data: {
         client: sale.customerName,
-        clientPhone: sale.customerPhone,
+        clientPhone: await resolveCustomerPhone(prisma, sale),
         projectId: sale.project.id,
         unit: sale.unit.unitNo,
         saleId: sale.id,
