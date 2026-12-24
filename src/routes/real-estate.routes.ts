@@ -998,4 +998,103 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
   }
 });
 
+
+// ---- Project Hub + Material Choices + Demo seed ----
+const mc = () => (prisma as any).materialChoice;
+router.get("/material-choices", authenticate, async (req: Request, res: Response) => {
+  const where: any = {};
+  if (req.query.projectId) where.projectId = String(req.query.projectId);
+  if (req.query.unitId) where.unitId = String(req.query.unitId);
+  res.json({ success: true, data: await mc().findMany({ where, orderBy: { createdAt: "desc" } }) });
+});
+router.post("/material-choices", authenticate, async (req: Request, res: Response) => {
+  try {
+    const b = req.body;
+    if (!b.projectId || !b.itemName) return res.status(400).json({ error: "projectId and itemName required" });
+    const data = await mc().create({ data: { projectId: b.projectId, unitId: b.unitId || null, saleId: b.saleId || null, customerName: b.customerName || null, category: b.category || "other", itemName: b.itemName, choiceType: b.choiceType || "standard", extraCost: Number(b.extraCost || 0), status: b.status || "requested", note: b.note || null } });
+    res.status(201).json({ success: true, data });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+router.put("/material-choices/:id", authenticate, async (req: Request, res: Response) => {
+  try { const b = { ...req.body }; if (b.extraCost !== undefined) b.extraCost = Number(b.extraCost || 0); delete b.id;
+    res.json({ success: true, data: await mc().update({ where: { id: req.params.id }, data: b }) });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+router.delete("/material-choices/:id", authenticate, async (req: Request, res: Response) => {
+  try { await mc().delete({ where: { id: req.params.id } }); res.json({ success: true }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+
+router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Response) => {
+  try {
+    const projectId = req.params.projectId;
+    const [project, units, sales, bookings, installments, materialChoices] = await Promise.all([
+      prisma.project.findUnique({ where: { id: projectId } }),
+      prisma.propertyUnit.findMany({ where: { projectId }, orderBy: { unitNo: "asc" } }),
+      prisma.propertySale.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
+      prisma.propertyBooking.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
+      prisma.installment.findMany({ where: { projectId }, include: { schedule: { orderBy: { dueDate: "asc" } } } }),
+      mc().findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }).catch(() => []),
+    ]);
+    if (!project) return res.status(404).json({ error: "Project not found" });
+    const now = new Date();
+    const sched = (saleId?: string, unitId?: string) => installments.filter((i: any) => (saleId && i.saleId === saleId) || (unitId && i.unitId === unitId)).flatMap((i: any) => i.schedule);
+    const enrich = (rows: any[]) => rows.map((r: any) => { const rem = r.amount - r.paidAmount; const overdue = rem > 0 && new Date(r.dueDate) < now; return { ...r, remaining: rem, overdue, daysOverdue: overdue ? Math.floor((now.getTime() - new Date(r.dueDate).getTime()) / 86400000) : 0 }; });
+    const unitsOut = units.map((u: any) => {
+      const sale = sales.find((s: any) => s.unitId === u.id && s.status !== "CANCELLED") || null;
+      const booking = bookings.find((b: any) => b.unitId === u.id && b.status === "ACTIVE") || null;
+      const rows = enrich(sched(sale?.id, u.id));
+      const next = rows.find((r: any) => r.remaining > 0) || null;
+      return { ...u, sale, booking, buyer: sale ? { name: sale.customerName, phone: sale.customerPhone, address: sale.customerAddress, nid: sale.customerNid } : booking ? { name: booking.customerName, phone: booking.customerPhone } : null,
+        payment: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.dueAmount, nextKisti: next, kistiBaki: rows.filter((r: any) => r.remaining > 0).length, overdueAmount: rows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0) } : null,
+        schedule: rows, materialChoices: materialChoices.filter((m: any) => m.unitId === u.id) };
+    });
+    const custMap = new Map<string, any>();
+    for (const u of unitsOut) { if (!u.buyer) continue; const k = u.buyer.name;
+      if (!custMap.has(k)) custMap.set(k, { name: k, phone: u.buyer.phone, address: (u.buyer as any).address, nid: (u.buyer as any).nid, units: [], sales: [], paid: 0, due: 0, downPayment: 0, total: 0, overdueAmount: 0, nextKisti: null, materialChoices: [] });
+      const c = custMap.get(k); c.units.push(u); if (u.sale) { c.sales.push(u.sale); c.paid += u.sale.paidAmount; c.due += u.sale.dueAmount; c.downPayment += u.sale.downPayment; c.total += u.sale.saleAmount; c.overdueAmount += u.payment?.overdueAmount || 0; if (!c.nextKisti || (u.payment?.nextKisti && new Date(u.payment.nextKisti.dueDate) < new Date(c.nextKisti.dueDate))) c.nextKisti = u.payment?.nextKisti || c.nextKisti; }
+      c.materialChoices.push(...u.materialChoices);
+    }
+    const allRows = enrich(installments.flatMap((i: any) => i.schedule.map((r: any) => ({ ...r, client: i.client, clientPhone: i.clientPhone, unit: i.unit, unitId: i.unitId, saleId: i.saleId }))));
+    const totals = { totalFlats: units.length, sold: units.filter((u: any) => u.status === "SOLD" || u.status === "HANDED_OVER").length, booked: units.filter((u: any) => u.status === "BOOKED").length, available: units.filter((u: any) => u.status === "AVAILABLE").length,
+      sellValue: sales.filter((s: any) => s.status !== "CANCELLED").reduce((a: number, s: any) => a + s.saleAmount, 0), collected: sales.reduce((a: number, s: any) => a + s.paidAmount, 0), due: sales.reduce((a: number, s: any) => a + s.dueAmount, 0),
+      overdueAmount: allRows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0), materialExtraCost: materialChoices.reduce((a: number, m: any) => a + (m.extraCost || 0), 0) };
+    res.json({ success: true, data: { project, totals, units: unitsOut, customers: [...custMap.values()], installments: allRows, materialChoices, sales, bookings } });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+
+router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => {
+  try {
+    let project = await prisma.project.findFirst({ where: { name: "HET Khadeza (Demo)" } });
+    if (project) { const c = await prisma.propertyUnit.count({ where: { projectId: project.id } }); if (c >= 8) return res.json({ success: true, data: { projectId: project.id, already: true } }); }
+    if (!project) project = await prisma.project.create({ data: { name: "HET Khadeza (Demo)", location: "Jolshiri Abashon, Dhaka", type: "Residential", status: "ACTIVE", budget: 120000000, startDate: new Date("2026-01-01"), endDate: new Date("2028-12-31"), manager: "Henry Joy Saha", totalUnits: 8, description: "Demo project for sir presentation - 8 flats" } });
+    const flats = [["A1","1",1250,8500000],["A2","1",1250,8500000],["B1","2",1450,9800000],["B2","2",1450,9800000],["C1","3",1650,11200000],["C2","3",1650,11200000],["D1","4",1850,12800000],["D2","4",1850,12800000]];
+    const buyers = [
+      { unit: "A1", name: "Demo Buyer Rahim Uddin", phone: "01711111111", down: 1700000, monthsAgo: 4, choices: [["tiles","Premium marble tiles","premium",350000,"approved","Dami tiles nibe"],["sanitary","Premium sanitary fittings","premium",120000,"requested",""]] },
+      { unit: "B1", name: "Demo Buyer Fatema Begum", phone: "01722222222", down: 2000000, monthsAgo: 2, choices: [["tiles","No tiles - own arrangement","none",0,"approved","Tiles lagabe na"],["paint","Premium paint","premium",80000,"requested",""]] },
+      { unit: "C1", name: "Demo Buyer Tanvir Ahmed", phone: "01733333333", down: 2500000, monthsAgo: 1, choices: [["kitchen","Modular kitchen cabinet","custom",450000,"approved",""],["door","Solid teak main door","premium",150000,"done",""]] },
+      { unit: "D1", name: "Demo Buyer Sharmin Akter", phone: "01744444444", down: 3000000, monthsAgo: 0, choices: [["tiles","Standard tiles","standard",0,"approved",""]] },
+    ];
+    for (const [unitNo, floor, size, price] of flats as any[]) {
+      let unit = await prisma.propertyUnit.findFirst({ where: { projectId: project.id, unitNo } });
+      if (!unit) unit = await prisma.propertyUnit.create({ data: { unitNo, floor, size, sizeUnit: "SFT", facing: "South", type: "FLAT", price, status: "AVAILABLE", projectId: project.id } });
+      const b = buyers.find((x) => x.unit === unitNo); if (!b) continue;
+      const existingSale = await prisma.propertySale.findFirst({ where: { unitId: unit.id } }); if (existingSale) continue;
+      const saleDate = new Date(); saleDate.setMonth(saleDate.getMonth() - b.monthsAgo);
+      const booking = await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, bookingAmount: 200000, status: "CONVERTED", projectId: project.id, unitId: unit.id } });
+      const due = price - b.down; const count = 36; const per = Math.round(due / count);
+      const sale = await prisma.propertySale.create({ data: { saleNo: `SAL-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, customerAddress: "Dhaka, Bangladesh", saleDate, saleAmount: price, downPayment: b.down, paidAmount: b.down, dueAmount: due, installmentCount: count, installmentAmount: per, status: "PARTIAL", projectId: project.id, unitId: unit.id, bookingId: booking.id } });
+      await prisma.propertyUnit.update({ where: { id: unit.id }, data: { status: "SOLD" } });
+      const start = new Date(saleDate); start.setMonth(start.getMonth() + 1);
+      await prisma.installment.create({ data: { client: b.name, clientPhone: b.phone, projectId: project.id, unit: unitNo, saleId: sale.id, unitId: unit.id, downPayment: b.down, totalAmount: due, paid: 0, schedule: { create: buildSchedule(due, count, start, per) } } });
+      for (const [category, itemName, choiceType, extraCost, status, note] of b.choices as any[])
+        await mc().create({ data: { projectId: project.id, unitId: unit.id, saleId: sale.id, customerName: b.name, category, itemName, choiceType, extraCost, status, note: note || null } });
+    }
+    // one booked flat
+    const a2 = await prisma.propertyUnit.findFirst({ where: { projectId: project.id, unitNo: "A2" } });
+    if (a2 && a2.status === "AVAILABLE") { await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-A2-${Date.now()}`, customerName: "Demo Buyer Kamal Hossain", customerPhone: "01755555555", bookingAmount: 200000, status: "ACTIVE", projectId: project.id, unitId: a2.id } }); await prisma.propertyUnit.update({ where: { id: a2.id }, data: { status: "BOOKED" } }); }
+    res.json({ success: true, data: { projectId: project.id } });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+
 export default router;

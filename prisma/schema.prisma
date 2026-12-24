@@ -1123,3 +1123,19 @@ model ProjectParty {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 }
+
+model MaterialChoice {
+  id           String   @id @default(cuid()) @map("_id")
+  projectId    String
+  unitId       String?
+  saleId       String?
+  customerName String?
+  category     String   @default("other")
+  itemName     String
+  choiceType   String   @default("standard")
+  extraCost    Float    @default(0)
+  status       String   @default("requested")
+  note         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
