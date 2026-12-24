@@ -256,7 +256,23 @@ router.delete("/roads/:id", authenticate, async (req: Request, res: Response) =>
 });
 
 const UNIT_TYPES = ["FLAT", "LAND", "SHOP", "OFFICE"];
-const UNIT_STATUSES = ["AVAILABLE", "BOOKED", "SOLD", "HOLD"];
+const UNIT_STATUSES = ["AVAILABLE", "BOOKED", "SOLD", "HANDED_OVER", "HOLD"];
+const UNIT_TRANSITIONS: Record<string, string[]> = {
+  AVAILABLE: ["BOOKED", "HOLD"],
+  BOOKED: ["AVAILABLE", "SOLD"],
+  SOLD: ["HANDED_OVER"],
+  HANDED_OVER: ["SOLD"],
+  HOLD: ["AVAILABLE"],
+};
+// Monthly schedule rows; last row absorbs rounding remainder.
+function buildSchedule(due: number, count: number, start: Date, per?: number) {
+  const each = per && per > 0 ? per : due / count;
+  return Array.from({ length: count }).map((_, i) => {
+    const dueDate = new Date(start); dueDate.setMonth(dueDate.getMonth() + i);
+    const amount = i === count - 1 ? Math.max(due - each * (count - 1), 0) : each;
+    return { dueDate, amount, paidAmount: 0, status: "unpaid" };
+  }).filter((r) => r.amount > 0);
+}
 
 // Whitelist + validate a unit payload. `existing` is set on update so a
 // projectId change can be checked against the target project (existence,
@@ -295,7 +311,7 @@ async function buildUnitData(body: Record<string, unknown>, existing?: { id: str
       }
     }
   }
-  for (const key of ["sizeUnit", "facing", "description"] as const) {
+  for (const key of ["sizeUnit", "facing", "floor", "description"] as const) {
     if (body[key] !== undefined) data[key] = body[key] === null || body[key] === "" ? null : String(body[key]);
   }
 
@@ -338,18 +354,27 @@ async function buildUnitData(body: Record<string, unknown>, existing?: { id: str
 // GET /api/real-estate/units
 router.get("/units", authenticate, async (req: Request, res: Response) => {
   try {
-    const { projectId, type, status } = req.query;
+    const { projectId, type, status, search } = req.query;
     const where: Record<string, unknown> = {};
     if (projectId) where.projectId = projectId;
     if (type) where.type = type;
     if (status) where.status = status;
-
+    if (search) {
+      const q = String(search);
+      where.OR = [
+        { unitNo: { contains: q, mode: "insensitive" } },
+        { sales: { some: { customerName: { contains: q, mode: "insensitive" } } } },
+        { bookings: { some: { customerName: { contains: q, mode: "insensitive" } } } },
+      ];
+    }
     const units = await prisma.propertyUnit.findMany({
-      where,
+      where: where as never,
       include: {
         project: { select: { id: true, name: true } },
         block: { select: { id: true, name: true } },
         road: { select: { id: true, name: true } },
+        sales: { orderBy: { saleDate: "desc" }, take: 1, select: { id: true, customerName: true, customerPhone: true, saleAmount: true, paidAmount: true, dueAmount: true } },
+        bookings: { where: { status: "ACTIVE" }, orderBy: { bookingDate: "desc" }, take: 1, select: { id: true, customerName: true, customerPhone: true } },
       },
       orderBy: { createdAt: "desc" },
     });
@@ -357,6 +382,81 @@ router.get("/units", authenticate, async (req: Request, res: Response) => {
   } catch {
     res.status(500).json({ error: "Server error" });
   }
+});
+
+// GET /api/real-estate/units/:id — flat detail: buyer, payment summary, schedule
+router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
+  try {
+    const unit = await prisma.propertyUnit.findUnique({
+      where: { id: req.params.id as string },
+      include: {
+        project: { select: { id: true, name: true } },
+        block: { select: { id: true, name: true } },
+        road: { select: { id: true, name: true } },
+        bookings: { orderBy: { bookingDate: "desc" } },
+        sales: { orderBy: { saleDate: "desc" } },
+      },
+    });
+    if (!unit) return res.status(404).json({ error: "Unit not found" });
+    const sale = unit.sales[0] || null;
+    const installment = sale
+      ? await prisma.installment.findFirst({
+          where: { OR: [{ saleId: sale.id }, { unitId: unit.id }] },
+          include: { schedule: { orderBy: { dueDate: "asc" } } },
+          orderBy: { createdAt: "desc" },
+        })
+      : null;
+    const now = new Date();
+    const schedule = (installment?.schedule || []).map((r) => ({
+      ...r,
+      remaining: Math.max(r.amount - r.paidAmount, 0),
+      overdue: r.status !== "paid" && r.dueDate < now,
+      daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0,
+    }));
+    const nextDue = schedule.find((r) => r.remaining > 0) || null;
+    const lastPayment = [...schedule].filter((r) => r.paidDate).sort((a, b) => +new Date(b.paidDate!) - +new Date(a.paidDate!))[0] || null;
+    res.json({ success: true, data: { ...unit, sale, installment: installment ? { ...installment, schedule } : null,
+      paymentSummary: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.dueAmount,
+        nextDueDate: nextDue?.dueDate || null, nextDueAmount: nextDue?.remaining || 0, lastPaymentDate: lastPayment?.paidDate || null } : null } });
+  } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
+});
+
+// PATCH /api/real-estate/units/:id/status — validated status flow.
+// BOOKED -> AVAILABLE cancels the active booking (flat free again).
+router.patch("/units/:id/status", authenticate, async (req: Request, res: Response) => {
+  try {
+    const status = String(req.body.status || "");
+    if (!UNIT_STATUSES.includes(status)) return res.status(400).json({ error: `status must be one of ${UNIT_STATUSES.join(", ")}` });
+    const unit = await prisma.propertyUnit.findUnique({ where: { id: req.params.id as string } });
+    if (!unit) return res.status(404).json({ error: "Unit not found" });
+    if (unit.status !== status && !(UNIT_TRANSITIONS[unit.status] || []).includes(status))
+      return res.status(400).json({ error: `Cannot move ${unit.status} -> ${status}` });
+    const updated = await prisma.$transaction(async (tx) => {
+      if (unit.status === "BOOKED" && status === "AVAILABLE")
+        await tx.propertyBooking.updateMany({ where: { unitId: unit.id, status: "ACTIVE" }, data: { status: "CANCELLED" } });
+      return tx.propertyUnit.update({ where: { id: unit.id }, data: { status: status as never } });
+    });
+    res.json({ success: true, data: updated });
+  } catch (err: unknown) { res.status(400).json({ error: (err as Error).message }); }
+});
+
+// GET /api/real-estate/overdue-installments — unpaid/partial kisti past due date
+router.get("/overdue-installments", authenticate, async (_req: Request, res: Response) => {
+  try {
+    const now = new Date();
+    const rows = await prisma.installmentSchedule.findMany({
+      where: { dueDate: { lt: now }, status: { not: "paid" } },
+      include: { installment: { include: { project: { select: { id: true, name: true } } } } },
+      orderBy: { dueDate: "asc" },
+    });
+    const data = rows.filter((r) => r.amount > r.paidAmount).map((r) => ({
+      scheduleId: r.id, installmentId: r.installmentId, buyer: r.installment.client, phone: r.installment.clientPhone,
+      project: r.installment.project?.name || null, flat: r.installment.unit, dueDate: r.dueDate,
+      amount: r.amount, paidAmount: r.paidAmount, remaining: r.amount - r.paidAmount,
+      daysOverdue: Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000),
+    }));
+    res.json({ success: true, data, totalRemaining: data.reduce((a, r) => a + r.remaining, 0) });
+  } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
 });
 
 router.post("/units", authenticate, async (req: Request, res: Response) => {
@@ -583,29 +683,39 @@ router.post("/sales", authenticate, async (req: Request, res: Response) => {
     if (req.body.installmentAmount !== undefined && req.body.installmentAmount !== null && req.body.installmentAmount !== "")
       req.body.installmentAmount = Number(req.body.installmentAmount); else delete req.body.installmentAmount;
 
-    const sale = await prisma.propertySale.create({
-      data: {
-        ...req.body,
-        saleNo,
-        saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
-        saleAmount,
-        paidAmount,
-        dueAmount: saleAmount - paidAmount,
-        status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
-      },
-    });
-
-    await prisma.propertyUnit.update({
-      where: { id: req.body.unitId },
-      data: { status: "SOLD" },
-    });
-
-    if (req.body.bookingId) {
-      await prisma.propertyBooking.update({
-        where: { id: req.body.bookingId },
-        data: { status: "CONVERTED" },
+    const { installmentStartDate, ...saleBody } = req.body;
+    const sale = await prisma.$transaction(async (tx) => {
+      const created = await tx.propertySale.create({
+        data: {
+          ...saleBody,
+          saleNo,
+          saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
+          saleAmount,
+          paidAmount,
+          dueAmount: saleAmount - paidAmount,
+          status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
+        },
       });
-    }
+      await tx.propertyUnit.update({ where: { id: req.body.unitId }, data: { status: "SOLD" } });
+      if (req.body.bookingId)
+        await tx.propertyBooking.update({ where: { id: req.body.bookingId }, data: { status: "CONVERTED" } });
+      // Auto monthly installment schedule when count given and due remains.
+      const count = Number(req.body.installmentCount || 0);
+      const due = saleAmount - paidAmount;
+      if (count > 0 && due > 0) {
+        const unit = await tx.propertyUnit.findUnique({ where: { id: req.body.unitId }, select: { unitNo: true } });
+        const start = installmentStartDate ? new Date(installmentStartDate) : (() => { const d = req.body.saleDate ? new Date(req.body.saleDate) : new Date(); d.setMonth(d.getMonth() + 1); return d; })();
+        await tx.installment.create({
+          data: {
+            client: created.customerName, clientPhone: created.customerPhone, projectId: created.projectId,
+            unit: unit?.unitNo || "", saleId: created.id, unitId: created.unitId, downPayment,
+            totalAmount: due, paid: 0,
+            schedule: { create: buildSchedule(due, count, start, Number(req.body.installmentAmount || 0) || undefined) },
+          },
+        });
+      }
+      return created;
+    });
 
     res.status(201).json({ success: true, data: sale });
   } catch (err: unknown) {
@@ -702,24 +812,11 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
     if (!sale) return res.status(404).json({ error: "Sale not found" });
     if (sale.dueAmount <= 0) return res.status(400).json({ error: "This sale has no due amount for installments" });
 
-    const months = Math.max(parseInt(String(req.body.months || 6), 10), 1);
+    const existingPlan = await prisma.installment.findFirst({ where: { saleId: sale.id } });
+    if (existingPlan) return res.status(409).json({ error: "Installment plan already exists for this sale" });
+    const months = Math.max(parseInt(String(req.body.months || sale.installmentCount || 6), 10), 1);
     const startDate = req.body.startDate ? new Date(req.body.startDate) : new Date();
-    const perInstallment = sale.dueAmount / months;
-
-    const schedule = Array.from({ length: months }).map((_, index) => {
-      const dueDate = new Date(startDate);
-      dueDate.setMonth(dueDate.getMonth() + index);
-      const amount = index === months - 1
-        ? sale.dueAmount - perInstallment * (months - 1)
-        : perInstallment;
-
-      return {
-        dueDate,
-        amount,
-        paidAmount: 0,
-        status: "unpaid",
-      };
-    });
+    const schedule = buildSchedule(sale.dueAmount, months, startDate, Number(req.body.amount || sale.installmentAmount || 0) || undefined);
 
     const installment = await prisma.installment.create({
       data: {
@@ -727,6 +824,9 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
         clientPhone: sale.customerPhone,
         projectId: sale.project.id,
         unit: sale.unit.unitNo,
+        saleId: sale.id,
+        unitId: sale.unitId,
+        downPayment: sale.downPayment,
         totalAmount: sale.dueAmount,
         paid: 0,
         schedule: { create: schedule },
@@ -740,7 +840,8 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
   }
 });
 
-// POST /api/real-estate/sales/:id/collect — record a collection against a sale
+// POST /api/real-estate/sales/:id/collect — record a collection against a sale;
+// allocates oldest-first across unpaid/partial kisti (partial supported).
 router.post("/sales/:id/collect", authenticate, async (req: Request, res: Response) => {
   try {
     const amount = Number(req.body.amount || 0);
@@ -748,10 +849,32 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
     const sale = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
     if (!sale) return res.status(404).json({ error: "Sale not found" });
     if (amount > sale.dueAmount) return res.status(400).json({ error: `Collection exceeds due amount (${sale.dueAmount})` });
-    const paidAmount = sale.paidAmount + amount;
-    const updated = await prisma.propertySale.update({
-      where: { id: sale.id },
-      data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+    const updated = await prisma.$transaction(async (tx) => {
+      const paidAmount = sale.paidAmount + amount;
+      const upd = await tx.propertySale.update({
+        where: { id: sale.id },
+        data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+      });
+      const plan = await tx.installment.findFirst({
+        where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
+        include: { schedule: { orderBy: { dueDate: "asc" } } }, orderBy: { createdAt: "desc" },
+      });
+      if (plan) {
+        let left = amount;
+        for (const row of plan.schedule) {
+          if (left <= 0) break;
+          const remaining = row.amount - row.paidAmount;
+          if (remaining <= 0) continue;
+          const take = Math.min(remaining, left); left -= take;
+          const newPaid = row.paidAmount + take;
+          await tx.installmentSchedule.update({ where: { id: row.id },
+            data: { paidAmount: newPaid, paidDate: new Date(), status: newPaid >= row.amount ? "paid" : "partial" } });
+        }
+        const planPaid = plan.paid + (amount - left);
+        await tx.installment.update({ where: { id: plan.id },
+          data: { paid: planPaid, status: planPaid >= plan.totalAmount ? "COMPLETED" : plan.status } });
+      }
+      return upd;
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });
   } catch (err: unknown) {

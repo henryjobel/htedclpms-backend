@@ -308,6 +308,7 @@ model PropertyUnit {
   size         Float?
   sizeUnit     String?
   facing       String?
+  floor        String?
   price        Float             @default(0)
   status       PropertyUnitStatus @default(AVAILABLE)
   description  String?
@@ -337,6 +338,7 @@ enum PropertyUnitStatus {
   AVAILABLE
   BOOKED
   SOLD
+  HANDED_OVER
   HOLD
 }
 
