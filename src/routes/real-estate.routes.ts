@@ -8,6 +8,7 @@ import {
   scheduleRemaining, parseMaterialChoiceInput, enrichMaterialChoice,
   normalizeMaterialStatus, MAX_INSTALLMENTS,
 } from "../lib/real-estate-validation";
+import { summarizeUnit } from "../lib/unit-summary";
 
 const router = Router();
 
@@ -28,17 +29,19 @@ router.get("/summary", authenticate, async (_req: Request, res: Response) => {
       prisma.propertySale.findMany(),
     ]);
 
-    const totalSales = sales.reduce((sum, item) => sum + item.saleAmount, 0);
-    const totalCollected = sales.reduce((sum, item) => sum + item.paidAmount, 0);
-    const totalDue = sales.reduce((sum, item) => sum + item.dueAmount, 0);
+    const liveSales = sales.filter((x) => x.status !== "CANCELLED");
+    const eff = units.map((u) => summarizeUnit(u, sales, bookings).effectiveStatus);
+    const totalSales = liveSales.reduce((sum, item) => sum + item.saleAmount, 0);
+    const totalCollected = liveSales.reduce((sum, item) => sum + item.paidAmount, 0);
+    const totalDue = liveSales.reduce((sum, item) => sum + item.dueAmount, 0);
 
     res.json({
       success: true,
       data: {
         totalUnits: units.length,
-        availableUnits: units.filter((item) => item.status === "AVAILABLE").length,
-        bookedUnits: units.filter((item) => item.status === "BOOKED").length,
-        soldUnits: units.filter((item) => item.status === "SOLD").length,
+        availableUnits: eff.filter((x) => x === "AVAILABLE").length,
+        bookedUnits: eff.filter((x) => x === "BOOKED").length,
+        soldUnits: eff.filter((x) => x === "SOLD" || x === "HANDED_OVER").length,
         totalBookings: bookings.length,
         totalSales,
         totalCollected,
@@ -433,7 +436,7 @@ router.get("/units", authenticate, async (req: Request, res: Response) => {
     const where: Record<string, unknown> = {};
     if (projectId) where.projectId = projectId;
     if (type) where.type = type;
-    if (status) where.status = status;
+    // status filter applied on effectiveStatus below, not stored status
     if (search) {
       const q = String(search);
       where.OR = [
@@ -448,12 +451,21 @@ router.get("/units", authenticate, async (req: Request, res: Response) => {
         project: { select: { id: true, name: true } },
         block: { select: { id: true, name: true } },
         road: { select: { id: true, name: true } },
-        sales: { orderBy: { saleDate: "desc" }, take: 1, select: { id: true, customerName: true, customerPhone: true, saleAmount: true, paidAmount: true, dueAmount: true } },
-        bookings: { where: { status: "ACTIVE" }, orderBy: { bookingDate: "desc" }, take: 1, select: { id: true, customerName: true, customerPhone: true } },
+        sales: { orderBy: { createdAt: "desc" }, select: { id: true, unitId: true, status: true, customerName: true, customerPhone: true, saleAmount: true, downPayment: true, paidAmount: true, dueAmount: true, saleDate: true, createdAt: true } },
+        bookings: { orderBy: { createdAt: "desc" }, select: { id: true, unitId: true, status: true, customerName: true, customerPhone: true, bookingAmount: true, bookingDate: true, createdAt: true } },
       },
       orderBy: { createdAt: "desc" },
     });
-    res.json({ success: true, data: units });
+    // One canonical summary per unit: same status/buyer/prices as popup.
+    let out = units.map((u) => {
+      const sum = summarizeUnit(u, u.sales, u.bookings);
+      return { ...u, status: sum.effectiveStatus, effectiveStatus: sum.effectiveStatus,
+        storedStatus: sum.storedStatus, listPrice: sum.listPrice, salePrice: sum.salePrice,
+        sale: sum.sale, booking: sum.booking, buyer: sum.buyer, payment: sum.payment,
+        sales: sum.sale ? [sum.sale] : [], bookings: sum.booking ? [sum.booking] : [] };
+    });
+    if (status) out = out.filter((u) => u.effectiveStatus === String(status).toUpperCase());
+    res.json({ success: true, data: out });
   } catch {
     res.status(500).json({ error: "Server error" });
   }
@@ -473,7 +485,8 @@ router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
       },
     });
     if (!unit) return res.status(404).json({ error: "Unit not found" });
-    const sale = unit.sales[0] || null;
+    const sum = summarizeUnit(unit, unit.sales, unit.bookings);
+    const sale = sum.sale;
     const installment = sale ? await findPlanForSale(prisma, sale) : null;
     const now = new Date();
     const schedule = (installment?.schedule || []).map((r) => ({
@@ -484,8 +497,12 @@ router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
     }));
     const nextDue = schedule.find((r) => r.remaining > 0) || null;
     const lastPayment = [...schedule].filter((r) => r.paidDate).sort((a, b) => +new Date(b.paidDate!) - +new Date(a.paidDate!))[0] || null;
-    res.json({ success: true, data: { ...unit, sale, installment: installment ? { ...installment, schedule } : null,
-      paymentSummary: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.dueAmount,
+    res.json({ success: true, data: { ...unit, status: sum.effectiveStatus, effectiveStatus: sum.effectiveStatus,
+      storedStatus: sum.storedStatus, listPrice: sum.listPrice, salePrice: sum.salePrice,
+      sale, booking: sum.booking, buyer: sum.buyer,
+      sales: sale ? [sale] : [], bookings: unit.bookings,
+      installment: installment ? { ...installment, schedule } : null,
+      paymentSummary: sale ? { total: sale.saleAmount, listPrice: sum.listPrice, salePrice: sum.salePrice, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.dueAmount,
         nextDueDate: nextDue?.dueDate || null, nextDueAmount: nextDue?.remaining || 0, lastPaymentDate: lastPayment?.paidDate || null } : null } });
   } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
 });
@@ -638,9 +655,10 @@ router.post("/bookings", authenticate, async (req: Request, res: Response) => {
       },
     });
 
+    const liveSale = await prisma.propertySale.findFirst({ where: { unitId: req.body.unitId, status: { not: "CANCELLED" } } });
     await prisma.propertyUnit.update({
       where: { id: req.body.unitId },
-      data: { status: "BOOKED" },
+      data: { status: liveSale ? "SOLD" : "BOOKED" },
     });
 
     res.status(201).json({ success: true, data: booking });
@@ -727,9 +745,10 @@ router.post("/bookings/:id/cancel", authenticate, async (req: Request, res: Resp
       },
     });
 
+    const liveSale = await prisma.propertySale.findFirst({ where: { unitId: booking.unitId, status: { not: "CANCELLED" } } });
     await prisma.propertyUnit.update({
       where: { id: booking.unitId },
-      data: { status: "AVAILABLE" },
+      data: { status: liveSale ? "SOLD" : "AVAILABLE" },
     });
 
     res.json({ success: true, data: updated });
@@ -1194,14 +1213,16 @@ router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Re
       })));
     };
     const unitsOut = units.map((u: any) => {
-      const sale = sales.find((x: any) => x.unitId === u.id && x.status !== "CANCELLED") || null;
-      const booking = bookings.find((x: any) => x.unitId === u.id && x.status === "ACTIVE") || null;
+      const sum = summarizeUnit(u, sales, bookings);
+      const sale = sum.sale;
+      const booking = sum.booking;
       const rows = enrich(schedFor(sale, u.id));
       const next = rows.find((r: any) => r.remaining > 0) || null;
-      return { ...u, sale, booking,
+      return { ...u, status: sum.effectiveStatus, effectiveStatus: sum.effectiveStatus, storedStatus: sum.storedStatus,
+        listPrice: sum.listPrice, salePrice: sum.salePrice, sale, booking,
         buyer: sale ? { name: sale.customerName, phone: sale.customerPhone, address: sale.customerAddress, nid: sale.customerNid }
           : booking ? { name: booking.customerName, phone: booking.customerPhone } : null,
-        payment: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.saleAmount - sale.paidAmount,
+        payment: sale ? { total: sale.saleAmount, listPrice: sum.listPrice, salePrice: sum.salePrice, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.saleAmount - sale.paidAmount,
           nextKisti: next, kistiBaki: rows.filter((r: any) => r.remaining > 0).length,
           overdueAmount: rows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0) } : null,
         schedule: rows,
@@ -1239,9 +1260,9 @@ router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Re
     const liveSales = sales.filter((x: any) => x.status !== "CANCELLED");
     const totals = {
       totalFlats: units.length,
-      sold: units.filter((u: any) => u.status === "SOLD" || u.status === "HANDED_OVER").length,
-      booked: units.filter((u: any) => u.status === "BOOKED").length,
-      available: units.filter((u: any) => u.status === "AVAILABLE").length,
+      sold: unitsOut.filter((u: any) => u.effectiveStatus === "SOLD" || u.effectiveStatus === "HANDED_OVER").length,
+      booked: unitsOut.filter((u: any) => u.effectiveStatus === "BOOKED").length,
+      available: unitsOut.filter((u: any) => u.effectiveStatus === "AVAILABLE").length,
       // Cancelled sales are excluded from every money total, not just sellValue.
       sellValue: liveSales.reduce((a: number, x: any) => a + x.saleAmount, 0),
       collected: liveSales.reduce((a: number, x: any) => a + x.paidAmount, 0),

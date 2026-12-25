@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
+import { summarizeUnit } from "../lib/unit-summary";
 
 // Contractor / Consultant / Supplier directories + project team links +
 // one-place project overview (flats, buyers, budget, day-to-day account).
@@ -86,30 +87,40 @@ router.get("/project-overview/:projectId", authenticate, async (req: Request, re
     const projectId = req.params.projectId as string;
     const project = await prisma.project.findUnique({ where: { id: projectId } });
     if (!project) return res.status(404).json({ error: "Project not found" });
-    const [parties, contractorAssigns, designRecords, units, sales, installments, vouchers, expenses, bills] = await Promise.all([
+    const [parties, contractorAssigns, designRecords, units, sales, bookings, installments, vouchers, expenses, bills] = await Promise.all([
       prisma.projectParty.findMany({ where: { projectId, status: "active" }, orderBy: { partyType: "asc" } }),
       prisma.contractorAssignment.findMany({ where: { projectId }, include: { contractor: { select: { id: true, name: true, specialty: true, phone: true, email: true } } } }),
       prisma.projectDesignRecord.findMany({ where: { projectId }, include: { consultant: { select: { id: true, name: true, company: true, consultantType: true, phone: true, email: true } } } }),
       prisma.propertyUnit.findMany({ where: { projectId }, orderBy: { unitNo: "asc" } }),
-      prisma.propertySale.findMany({ where: { projectId }, orderBy: { saleDate: "desc" } }),
+      prisma.propertySale.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
+      prisma.propertyBooking.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
       prisma.installment.findMany({ where: { projectId }, include: { schedule: { orderBy: { dueDate: "asc" } } } }),
       prisma.voucher.findMany({ where: { projectId }, orderBy: { voucherDate: "desc" }, take: 200 }),
       prisma.projectExpense.findMany({ where: { projectId }, orderBy: { expenseDate: "desc" }, take: 200 }),
       prisma.bill.findMany({ where: { projectId }, orderBy: { billDate: "desc" }, take: 200 }),
     ]);
-    const saleByUnit = new Map(sales.map((s) => [s.unitId, s]));
     const flats = units.map((u) => {
-      const s = saleByUnit.get(u.id);
+      const sum = summarizeUnit(u, sales, bookings);
+      const s = sum.sale;
+      const b = sum.booking;
       const inst = installments.find((i) => i.saleId === s?.id || i.unitId === u.id || (s && i.client === s.customerName && i.unit === u.unitNo));
       return {
         unitId: u.id, unitNo: u.unitNo, type: u.type, size: u.size, sizeUnit: u.sizeUnit,
-        listPrice: u.price, status: u.status,
+        floor: (u as any).floor ?? null, facing: (u as any).facing ?? null,
+        listPrice: sum.listPrice, salePrice: sum.salePrice, price: sum.listPrice,
+        status: sum.effectiveStatus, effectiveStatus: sum.effectiveStatus, storedStatus: sum.storedStatus,
+        booking: b ? { bookingId: b.id, name: b.customerName, phone: b.customerPhone, bookingAmount: b.bookingAmount, bookingDate: b.bookingDate, status: b.status } : null,
         buyer: s ? {
           saleId: s.id, name: s.customerName, phone: s.customerPhone, email: s.customerEmail,
           address: s.customerAddress, nid: s.customerNid, saleDate: s.saleDate,
           sellPrice: s.saleAmount, downPayment: s.downPayment, paidAmount: s.paidAmount,
           dueAmount: s.dueAmount, installmentCount: s.installmentCount,
-          installmentAmount: s.installmentAmount, status: s.status,
+          installmentAmount: s.installmentAmount, status: s.status, kind: "SALE",
+        } : b ? {
+          bookingId: b.id, name: b.customerName, phone: b.customerPhone,
+          sellPrice: null, downPayment: b.bookingAmount, paidAmount: null,
+          dueAmount: null, installmentCount: null, installmentAmount: null,
+          status: b.status, kind: "BOOKING",
         } : null,
         installment: inst ? { id: inst.id, totalAmount: inst.totalAmount, paid: inst.paid, downPayment: inst.downPayment, status: inst.status, schedule: inst.schedule } : null,
       };
@@ -122,11 +133,13 @@ router.get("/project-overview/:projectId", authenticate, async (req: Request, re
     ].sort((a, b) => +new Date(b.date) - +new Date(a.date));
     const totals = {
       budget: project.budget,
-      flatsTotal: units.length, flatsSold: units.filter((u) => u.status === "SOLD").length,
+      flatsTotal: units.length, flatsSold: flats.filter((f) => f.effectiveStatus === "SOLD" || f.effectiveStatus === "HANDED_OVER").length,
+      flatsBooked: flats.filter((f) => f.effectiveStatus === "BOOKED").length,
+      flatsAvailable: flats.filter((f) => f.effectiveStatus === "AVAILABLE").length,
       listValue: units.reduce((a, u) => a + u.price, 0),
-      sellValue: sales.reduce((a, s) => a + s.saleAmount, 0),
-      collected: sales.reduce((a, s) => a + s.paidAmount, 0),
-      due: sales.reduce((a, s) => a + s.dueAmount, 0),
+      sellValue: sales.filter((x) => x.status !== "CANCELLED").reduce((a, s) => a + s.saleAmount, 0),
+      collected: sales.filter((x) => x.status !== "CANCELLED").reduce((a, s) => a + s.paidAmount, 0),
+      due: sales.filter((x) => x.status !== "CANCELLED").reduce((a, s) => a + s.dueAmount, 0),
       partyContract: parties.reduce((a, p) => a + p.contractValue, 0) + contractorAssigns.reduce((a, c) => a + c.contractValue, 0)
         + designRecords.reduce((a, d) => a + (d.feeAmount || 0), 0),
       partyPaid: parties.reduce((a, p) => a + p.paidAmount, 0) + contractorAssigns.reduce((a, c) => a + c.paid, 0)
