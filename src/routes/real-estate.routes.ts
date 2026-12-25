@@ -9,6 +9,7 @@ import {
   normalizeMaterialStatus, MAX_INSTALLMENTS,
 } from "../lib/real-estate-validation";
 import { summarizeUnit } from "../lib/unit-summary";
+import { KHADEZA_A4, khadezaA4Due, khadezaA4Schedule } from "../lib/khadeza-a4-seed";
 
 const router = Router();
 
@@ -1338,6 +1339,63 @@ async function backfillDemoMaterials(projectId: string) {
   return updated;
 }
 
+// HET Khadeza Flat A-4 dummy (deed schedule, anonymised buyer): idempotent,
+// runs on every Load Demo click so the already-seeded demo project gains A-4
+// without duplicating. A real (non-dummy) A-4 sale is never overwritten.
+async function ensureKhadezaA4(projectId: string) {
+  const due = khadezaA4Due();
+  let unit = await prisma.propertyUnit.findFirst({ where: { projectId, unitNo: KHADEZA_A4.unitNo } });
+  if (!unit) {
+    unit = await prisma.propertyUnit.create({ data: {
+      unitNo: KHADEZA_A4.unitNo, floor: KHADEZA_A4.floor, size: KHADEZA_A4.size,
+      sizeUnit: KHADEZA_A4.sizeUnit, type: KHADEZA_A4.type, price: KHADEZA_A4.totalPrice,
+      status: "SOLD", description: KHADEZA_A4.description, projectId } });
+  }
+  let sale = await prisma.propertySale.findFirst({
+    where: { unitId: unit.id, status: { not: "CANCELLED" } }, orderBy: { saleDate: "desc" } });
+  if (sale && sale.customerName !== KHADEZA_A4.buyerName) {
+    return { unitId: unit.id, skipped: "real-sale-exists" };
+  }
+  if (!sale) {
+    sale = await prisma.propertySale.create({ data: {
+      saleNo: `SAL-DEMO-A4-${Date.now()}`, customerName: KHADEZA_A4.buyerName,
+      customerPhone: null, customerAddress: null, customerNid: null,
+      saleDate: new Date(), saleAmount: KHADEZA_A4.totalPrice,
+      downPayment: KHADEZA_A4.downPayment, paidAmount: KHADEZA_A4.downPayment,
+      dueAmount: due, installmentCount: KHADEZA_A4.installments.length,
+      installmentAmount: null, status: "PARTIAL",
+      remarks: "Dummy seed - deed schedule (buyer anonymised)",
+      projectId, unitId: unit.id } });
+  }
+  await prisma.propertyUnit.update({ where: { id: unit.id }, data: {
+    floor: KHADEZA_A4.floor, size: KHADEZA_A4.size, sizeUnit: KHADEZA_A4.sizeUnit,
+    price: KHADEZA_A4.totalPrice, status: "SOLD", description: KHADEZA_A4.description } });
+  const rows = khadezaA4Schedule(new Date(sale.saleDate));
+  let plan = await prisma.installment.findFirst({
+    where: { saleId: sale.id }, include: { schedule: { orderBy: { dueDate: "asc" } } } });
+  if (!plan) {
+    plan = await prisma.installment.create({ data: {
+      client: KHADEZA_A4.buyerName, clientPhone: null, projectId,
+      unit: KHADEZA_A4.unitNo, saleId: sale.id, unitId: unit.id,
+      downPayment: KHADEZA_A4.downPayment, totalAmount: due, paid: 0,
+      schedule: { create: rows } },
+      include: { schedule: { orderBy: { dueDate: "asc" } } } });
+  } else {
+    const exact = plan.schedule.length === rows.length && plan.schedule.every((r: any, i: number) =>
+      r.amount === rows[i].amount && r.label === rows[i].label);
+    const anyPaid = plan.schedule.some((r: any) => r.paidAmount > 0);
+    if (!exact && !anyPaid) {
+      await prisma.installmentSchedule.deleteMany({ where: { installmentId: plan.id } });
+      await prisma.installmentSchedule.createMany({
+        data: rows.map((r) => ({ ...r, installmentId: plan.id })) });
+    }
+    await prisma.installment.update({ where: { id: plan.id }, data: {
+      client: KHADEZA_A4.buyerName, clientPhone: null, unit: KHADEZA_A4.unitNo,
+      unitId: unit.id, downPayment: KHADEZA_A4.downPayment, totalAmount: due } });
+  }
+  return { unitId: unit.id, saleId: sale.id, schedule: rows.length };
+}
+
 router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => {
   try {
     let project = await prisma.project.findFirst({ where: { name: "HET Khadeza (Demo)" } });
@@ -1347,7 +1405,8 @@ router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => 
         // Already seeded (possibly before brand/qty/cost existed): heal the
         // material rows in place instead of returning with blank columns.
         const backfilled = await backfillDemoMaterials(project.id);
-        return res.json({ success: true, data: { projectId: project.id, already: true, backfilled } });
+        const a4 = await ensureKhadezaA4(project.id);
+        return res.json({ success: true, data: { projectId: project.id, already: true, backfilled, a4 } });
       }
     }
     if (!project) project = await prisma.project.create({ data: { name: "HET Khadeza (Demo)", location: "Jolshiri Abashon, Dhaka", type: "Residential", status: "ACTIVE", budget: 120000000, startDate: new Date("2026-01-01"), endDate: new Date("2028-12-31"), manager: "Henry Joy Saha", totalUnits: 8, description: "Demo project for sir presentation - 8 flats" } });
@@ -1390,7 +1449,8 @@ router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => 
       await prisma.propertyUnit.update({ where: { id: a2.id }, data: { status: "BOOKED" } });
     }
     const backfilled = await backfillDemoMaterials(project.id);
-    res.json({ success: true, data: { projectId: project.id, backfilled } });
+    const a4 = await ensureKhadezaA4(project.id);
+    res.json({ success: true, data: { projectId: project.id, backfilled, a4 } });
   } catch (e: any) { res.status(errorStatus(e, 500)).json({ error: e.message }); }
 });
 
