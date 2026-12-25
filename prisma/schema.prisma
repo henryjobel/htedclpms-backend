@@ -720,6 +720,7 @@ model InstallmentSchedule {
   installmentId String
   dueDate       DateTime
   amount        Float
+  label         String?
   paidAmount    Float       @default(0)
   paidDate      DateTime?
   status        String      @default("unpaid")
