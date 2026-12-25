@@ -3,6 +3,10 @@ import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
 import { AuthRequest } from "../middleware/auth";
 import { generateVoucherNo } from "../lib/voucher-number";
+import {
+  httpError, errorStatus, asRecord, reqString, optString, finiteNumber,
+  validDate, MAX_INSTALLMENTS,
+} from "../lib/real-estate-validation";
 
 const router = Router();
 
@@ -640,77 +644,141 @@ router.get("/installments", authenticate, async (_req: Request, res: Response) =
 // POST /api/accounts/installments
 router.post("/installments", authenticate, async (req: Request, res: Response) => {
   try {
-    const { client, clientPhone, projectId, unit, totalAmount, schedule } = req.body;
-    const installment = await prisma.installment.create({
-      data: {
-        client,
-        clientPhone,
-        projectId,
-        unit,
-        totalAmount,
-        schedule: { create: schedule },
-      },
-      include: { schedule: true },
+    const b = asRecord(req.body ?? {});
+    const client = reqString(b.client, "client", 200);
+    const clientPhone = optString(b.clientPhone, "clientPhone", 50);
+    const projectId = reqString(b.projectId, "projectId", 100);
+    const unit = reqString(b.unit, "unit", 100);
+    const totalAmount = finiteNumber(b.totalAmount, "totalAmount", { min: 0, exclusiveMin: true });
+    const downPayment = b.downPayment === undefined || b.downPayment === null || b.downPayment === ""
+      ? 0 : finiteNumber(b.downPayment, "downPayment", { min: 0 });
+    const saleId = optString(b.saleId, "saleId", 100);
+    const unitId = optString(b.unitId, "unitId", 100);
+    if (!Array.isArray(b.schedule) || b.schedule.length === 0)
+      throw httpError(400, "schedule must be a non-empty array");
+    if (b.schedule.length > MAX_INSTALLMENTS)
+      throw httpError(400, `schedule cannot have more than ${MAX_INSTALLMENTS} rows`);
+    let scheduleTotal = 0;
+    let schedulePaid = 0;
+    const schedule = b.schedule.map((row: unknown, i: number) => {
+      const r = asRecord(row);
+      const amount = finiteNumber(r.amount, `schedule[${i}].amount`, { min: 0, exclusiveMin: true });
+      const paidAmount = r.paidAmount === undefined || r.paidAmount === null || r.paidAmount === ""
+        ? 0 : finiteNumber(r.paidAmount, `schedule[${i}].paidAmount`, { min: 0 });
+      if (paidAmount > amount)
+        throw httpError(400, `schedule[${i}].paidAmount cannot exceed its amount`);
+      const status = r.status === undefined || r.status === null || r.status === ""
+        ? (paidAmount >= amount ? "paid" : paidAmount > 0 ? "partial" : "unpaid")
+        : reqString(r.status, `schedule[${i}].status`, 20).toLowerCase();
+      if (!["paid", "partial", "unpaid"].includes(status))
+        throw httpError(400, `schedule[${i}].status must be one of paid, partial, unpaid`);
+      scheduleTotal += amount;
+      schedulePaid += paidAmount;
+      return {
+        dueDate: validDate(r.dueDate, `schedule[${i}].dueDate`),
+        amount, paidAmount, status,
+        paidDate: paidAmount > 0
+          ? (r.paidDate ? validDate(r.paidDate, `schedule[${i}].paidDate`) : new Date())
+          : null,
+      };
+    });
+    if (scheduleTotal > totalAmount + 0.01)
+      throw httpError(400, "Schedule total cannot exceed totalAmount");
+    const installment = await prisma.$transaction(async (tx: any) => {
+      const project = await tx.project.findUnique({ where: { id: projectId }, select: { id: true } });
+      if (!project) throw httpError(400, "Project not found");
+      if (unitId) {
+        const u = await tx.propertyUnit.findUnique({ where: { id: unitId }, select: { projectId: true } });
+        if (!u) throw httpError(400, "Unit not found");
+        if (u.projectId !== projectId) throw httpError(400, "Unit does not belong to the selected project");
+      }
+      if (saleId) {
+        const sale = await tx.propertySale.findUnique({ where: { id: saleId }, select: { projectId: true, unitId: true } });
+        if (!sale) throw httpError(400, "Sale not found");
+        if (sale.projectId !== projectId) throw httpError(400, "Sale does not belong to the selected project");
+        if (unitId && sale.unitId !== unitId) throw httpError(400, "Sale does not belong to the selected unit");
+        const existing = await tx.installment.findFirst({ where: { saleId }, select: { id: true } });
+        if (existing) throw httpError(409, "Installment plan already exists for this sale");
+      }
+      return tx.installment.create({
+        data: {
+          client, clientPhone, projectId, unit, totalAmount, downPayment,
+          saleId: saleId ?? undefined, unitId: unitId ?? undefined,
+          paid: schedulePaid,
+          status: schedulePaid >= totalAmount ? "COMPLETED" : "ACTIVE",
+          schedule: { create: schedule },
+        },
+        include: { schedule: true },
+      });
     });
     res.status(201).json({ success: true, data: installment });
-  } catch {
-    res.status(500).json({ error: "Server error" });
+  } catch (err: unknown) {
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
 // POST /api/accounts/installments/:id/pay
 router.post("/installments/:id/pay", authenticate, async (req: Request, res: Response) => {
   try {
-    const { scheduleId, amount, paidDate } = req.body;
+    const b = asRecord(req.body ?? {});
+    const scheduleId = reqString(b.scheduleId, "scheduleId", 100);
+    // NaN used to slip past `paymentAmount <= 0` and corrupt paid totals.
+    const paymentAmount = finiteNumber(b.amount, "amount", { min: 0, exclusiveMin: true });
+    const paidDate = b.paidDate ? validDate(b.paidDate, "paidDate") : new Date();
     const installmentId = req.params.id as string;
-    const paymentAmount = Number(amount || 0);
 
-    if (!scheduleId || paymentAmount <= 0) {
-      return res.status(400).json({ error: "Valid schedule and payment amount are required" });
-    }
-
-    await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx: any) => {
       const schedule = await tx.installmentSchedule.findUnique({ where: { id: scheduleId } });
       if (!schedule || schedule.installmentId !== installmentId) {
-        throw new Error("Installment schedule not found");
+        throw httpError(404, "Installment schedule not found");
       }
+      const remaining = schedule.amount - schedule.paidAmount;
+      if (remaining <= 0) throw httpError(400, "This installment is already fully paid");
+      if (paymentAmount > remaining) {
+        throw httpError(400, `Payment exceeds scheduled remaining amount (${remaining})`);
+      }
+      const installmentBefore = await tx.installment.findUnique({ where: { id: installmentId } });
+      if (!installmentBefore) throw httpError(404, "Installment not found");
+      // Keep the linked sale in sync so due actually decreases — and refuse
+      // a payment the sale cannot absorb instead of silently capping it
+      // while the schedule still increments (the old desync).
+      const sale = (installmentBefore.saleId ? await tx.propertySale.findUnique({ where: { id: installmentBefore.saleId } }) : null)
+        || await tx.propertySale.findFirst({
+          where: { projectId: installmentBefore.projectId, customerName: installmentBefore.client, unit: { unitNo: installmentBefore.unit } },
+          orderBy: { saleDate: "desc" },
+        });
+      if (sale && sale.status === "CANCELLED")
+        throw httpError(400, "Cannot collect against a cancelled sale");
+      if (sale && paymentAmount > sale.saleAmount - sale.paidAmount)
+        throw httpError(400, `Payment exceeds sale due amount (${sale.saleAmount - sale.paidAmount})`);
 
       const newPaidAmount = schedule.paidAmount + paymentAmount;
-      if (newPaidAmount > schedule.amount) {
-        throw new Error("Payment exceeds scheduled amount");
-      }
-
       await tx.installmentSchedule.update({
         where: { id: scheduleId },
         data: {
           paidAmount: newPaidAmount,
-          paidDate: paidDate ? new Date(paidDate) : new Date(),
+          paidDate,
           status: newPaidAmount >= schedule.amount ? "paid" : "partial",
         },
       });
+      const planPaid = Math.min(installmentBefore.paid + paymentAmount, installmentBefore.totalAmount);
       const installment = await tx.installment.update({
         where: { id: installmentId },
-        data: { paid: { increment: paymentAmount } },
-        include: { project: { select: { id: true } } },
+        data: { paid: planPaid, status: planPaid >= installmentBefore.totalAmount ? "COMPLETED" : "ACTIVE" },
       });
-      // Keep the linked sale in sync so due actually decreases.
-      const sale = (installment.saleId ? await tx.propertySale.findUnique({ where: { id: installment.saleId } }) : null)
-        || await tx.propertySale.findFirst({
-          where: { projectId: installment.projectId, customerName: installment.client, unit: { unitNo: installment.unit } },
-          orderBy: { saleDate: "desc" },
-        });
       if (sale) {
-        const paidAmount = Math.min(sale.paidAmount + paymentAmount, sale.saleAmount);
+        const paidAmount = sale.paidAmount + paymentAmount;
         await tx.propertySale.update({
           where: { id: sale.id },
           data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
         });
       }
+      return installment;
     });
 
-    res.json({ success: true, message: "Payment recorded" });
+    res.json({ success: true, data: result, message: "Payment recorded" });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
@@ -718,13 +786,15 @@ router.post("/installments/:id/pay", authenticate, async (req: Request, res: Res
 router.delete("/installments/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const installmentId = req.params.id as string;
+    const existing = await prisma.installment.findUnique({ where: { id: installmentId }, select: { id: true } });
+    if (!existing) return res.status(404).json({ error: "Installment not found" });
     await prisma.$transaction([
       prisma.installmentSchedule.deleteMany({ where: { installmentId } }),
       prisma.installment.delete({ where: { id: installmentId } }),
     ]);
     res.json({ success: true, message: "Installment deleted" });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 

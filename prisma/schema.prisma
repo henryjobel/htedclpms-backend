@@ -1125,17 +1125,30 @@ model ProjectParty {
 }
 
 model MaterialChoice {
-  id           String   @id @default(cuid()) @map("_id")
-  projectId    String
-  unitId       String?
-  saleId       String?
-  customerName String?
-  category     String   @default("other")
-  itemName     String
-  choiceType   String   @default("standard")
-  extraCost    Float    @default(0)
-  status       String   @default("requested")
-  note         String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id            String   @id @default(cuid()) @map("_id")
+  projectId     String
+  unitId        String?
+  saleId        String?
+  customerName  String?
+  category      String   @default("Other")
+  itemName      String
+  // Customer's selected option text (e.g. "Marble finish 24x24"); choiceType
+  // stays the standard/premium/custom/none classification.
+  choice        String?
+  choiceType    String   @default("standard")
+  brand         String?
+  color         String?
+  specification String?
+  quantity      Float?
+  // Measure unit for quantity (sft / pcs / set); named unitName because
+  // `unit` is the flat relation name used in API responses.
+  unitName      String?
+  // estimatedCost is shown in the hub; extraCost is the legacy field hub
+  // totals sum. The API keeps both in sync on write.
+  estimatedCost Float    @default(0)
+  extraCost     Float    @default(0)
+  status        String   @default("PENDING")
+  note          String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }

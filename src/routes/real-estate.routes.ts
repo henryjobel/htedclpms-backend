@@ -2,6 +2,12 @@
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
+import {
+  httpError, errorStatus, asRecord, optString, reqString,
+  finiteNumber, optNumber, optDate, validDate, buildSchedule,
+  scheduleRemaining, parseMaterialChoiceInput, enrichMaterialChoice,
+  normalizeMaterialStatus, MAX_INSTALLMENTS,
+} from "../lib/real-estate-validation";
 
 const router = Router();
 
@@ -291,12 +297,17 @@ async function resolveCustomerPhone(tx: any, opts: { customerPhone?: unknown; bo
 
 // Allocate a payment delta across a sale's installment schedule:
 // positive = oldest-first (partial supported), negative = reverse newest-first.
+// The sale's own plan wins; a unit-only plan (created before saleId linking)
+// is only a fallback, so an old buyer's plan never absorbs a new sale's money.
+async function findPlanForSale(tx: any, sale: { id: string; unitId: string }) {
+  const include = { schedule: { orderBy: { dueDate: "asc" } } };
+  return (await tx.installment.findFirst({ where: { saleId: sale.id }, include, orderBy: { createdAt: "desc" } }))
+    || tx.installment.findFirst({ where: { unitId: sale.unitId }, include, orderBy: { createdAt: "desc" } });
+}
+
 async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number) {
   if (!delta) return;
-  const plan = await tx.installment.findFirst({
-    where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
-    include: { schedule: { orderBy: { dueDate: "asc" } } }, orderBy: { createdAt: "desc" },
-  });
+  const plan = await findPlanForSale(tx, sale);
   if (!plan) return;
   let left = Math.abs(delta);
   const rows = delta > 0 ? plan.schedule : [...plan.schedule].reverse();
@@ -329,10 +340,7 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
 // when plan total == saleAmount - downPayment, schedule paid should equal
 // paidAmount - downPayment. Allocate/reverse only the difference.
 async function reconcileSchedule(tx: any, sale: any) {
-  const plan = await tx.installment.findFirst({
-    where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
-    include: { schedule: true }, orderBy: { createdAt: "desc" },
-  });
+  const plan = await findPlanForSale(tx, sale);
   if (!plan) return;
   if (Math.abs((sale.saleAmount - plan.totalAmount) - (sale.downPayment || 0)) > 0.01) return;
   const target = Math.max(0, Math.min(plan.totalAmount, sale.paidAmount - (sale.downPayment || 0)));
@@ -340,15 +348,6 @@ async function reconcileSchedule(tx: any, sale: any) {
   if (Math.abs(target - current) > 0.01) await allocateToSchedule(tx, sale, target - current);
 }
 
-// Monthly schedule rows; last row absorbs rounding remainder.
-function buildSchedule(due: number, count: number, start: Date, per?: number) {
-  const each = per && per > 0 ? per : due / count;
-  return Array.from({ length: count }).map((_, i) => {
-    const dueDate = new Date(start); dueDate.setMonth(dueDate.getMonth() + i);
-    const amount = i === count - 1 ? Math.max(due - each * (count - 1), 0) : each;
-    return { dueDate, amount, paidAmount: 0, status: "unpaid" };
-  }).filter((r) => r.amount > 0);
-}
 
 // Whitelist + validate a unit payload. `existing` is set on update so a
 // projectId change can be checked against the target project (existence,
@@ -475,18 +474,12 @@ router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
     });
     if (!unit) return res.status(404).json({ error: "Unit not found" });
     const sale = unit.sales[0] || null;
-    const installment = sale
-      ? await prisma.installment.findFirst({
-          where: { OR: [{ saleId: sale.id }, { unitId: unit.id }] },
-          include: { schedule: { orderBy: { dueDate: "asc" } } },
-          orderBy: { createdAt: "desc" },
-        })
-      : null;
+    const installment = sale ? await findPlanForSale(prisma, sale) : null;
     const now = new Date();
     const schedule = (installment?.schedule || []).map((r) => ({
       ...r,
-      remaining: Math.max(r.amount - r.paidAmount, 0),
-      overdue: r.status !== "paid" && r.dueDate < now,
+      remaining: scheduleRemaining(r),
+      overdue: scheduleRemaining(r) > 0 && r.dueDate < now,
       daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0,
     }));
     const nextDue = schedule.find((r) => r.remaining > 0) || null;
@@ -762,93 +755,162 @@ router.get("/sales", authenticate, async (_req: Request, res: Response) => {
   }
 });
 
+// Whitelist + validate a sale payload. Unknown fields are dropped (they used
+// to reach Prisma as raw errors or mass-assign id/createdAt/status), amounts
+// must be finite and consistent, and installment terms are checked against
+// the due amount before anything is written.
+function parseSaleInput(body: unknown, existing?: any) {
+  const b = asRecord(body);
+  const has = (k: string) => b[k] !== undefined;
+  const data: Record<string, unknown> = {};
+  if (has("customerName") || !existing) data.customerName = reqString(b.customerName, "customerName", 200);
+  if (has("customerPhone")) data.customerPhone = optString(b.customerPhone, "customerPhone", 50);
+  if (has("customerEmail")) data.customerEmail = optString(b.customerEmail, "customerEmail", 200);
+  if (has("customerAddress")) data.customerAddress = optString(b.customerAddress, "customerAddress", 500);
+  if (has("customerNid")) data.customerNid = optString(b.customerNid, "customerNid", 50);
+  if (has("remarks")) data.remarks = optString(b.remarks, "remarks", 1000);
+  if (has("projectId") || !existing) data.projectId = reqString(b.projectId, "projectId", 100);
+  if (has("unitId") || !existing) data.unitId = reqString(b.unitId, "unitId", 100);
+  if (has("bookingId")) data.bookingId = optString(b.bookingId, "bookingId", 100);
+  if (has("saleDate")) data.saleDate = optDate(b.saleDate, "saleDate");
+  if (has("status") && b.status !== null && b.status !== "") {
+    const status = reqString(b.status, "status", 50).toUpperCase();
+    if (!["PAID", "PARTIAL", "DUE", "CANCELLED"].includes(status))
+      throw httpError(400, "status must be one of PAID, PARTIAL, DUE, CANCELLED");
+    if (status === "CANCELLED" && existing?.status !== "CANCELLED")
+      throw httpError(400, "A sale cannot be created or edited into CANCELLED status here");
+    // PAID/PARTIAL/DUE are derived from amounts below, never taken as given.
+  }
+  const saleAmount = has("saleAmount")
+    ? finiteNumber(b.saleAmount, "saleAmount", { min: 0, exclusiveMin: true })
+    : existing?.saleAmount;
+  if (saleAmount === undefined) throw httpError(400, "saleAmount is required");
+  const downPayment = has("downPayment")
+    ? finiteNumber(b.downPayment === "" || b.downPayment === null ? 0 : b.downPayment, "downPayment", { min: 0 })
+    : existing?.downPayment ?? 0;
+  const paidAmount = has("paidAmount")
+    ? finiteNumber(b.paidAmount === "" || b.paidAmount === null ? 0 : b.paidAmount, "paidAmount", { min: 0 })
+    : existing?.paidAmount ?? downPayment;
+  if (downPayment > saleAmount) throw httpError(400, "Down payment cannot exceed sale amount");
+  if (paidAmount > saleAmount) throw httpError(400, "Paid amount cannot exceed sale amount");
+  if (downPayment > paidAmount) throw httpError(400, "Down payment cannot exceed paid amount");
+  const installmentCount = has("installmentCount")
+    ? optNumber(b.installmentCount, "installmentCount", { min: 1, max: MAX_INSTALLMENTS, integer: true })
+    : existing?.installmentCount ?? undefined;
+  const installmentAmount = has("installmentAmount")
+    ? optNumber(b.installmentAmount, "installmentAmount", { min: 0, exclusiveMin: true })
+    : existing?.installmentAmount ?? undefined;
+  const installmentStartDate = has("installmentStartDate")
+    ? optDate(b.installmentStartDate, "installmentStartDate") : undefined;
+  return { data, saleAmount, downPayment, paidAmount, installmentCount, installmentAmount, installmentStartDate };
+}
+
+// Project/unit/booking must exist and belong together; a unit can have only
+// one live (non-cancelled) sale.
+async function checkSaleLinks(tx: any, links: { projectId: string; unitId: string; bookingId?: string | null }, saleId?: string) {
+  const project = await tx.project.findUnique({ where: { id: links.projectId }, select: { id: true } });
+  if (!project) throw httpError(400, "Project not found");
+  const unit = await tx.propertyUnit.findUnique({ where: { id: links.unitId }, select: { id: true, unitNo: true, projectId: true } });
+  if (!unit) throw httpError(400, "Unit not found");
+  if (unit.projectId !== links.projectId) throw httpError(400, "Unit does not belong to the selected project");
+  if (links.bookingId) {
+    const booking = await tx.propertyBooking.findUnique({ where: { id: links.bookingId }, select: { id: true, unitId: true, projectId: true, status: true } });
+    if (!booking) throw httpError(400, "Booking not found");
+    if (booking.unitId !== links.unitId || booking.projectId !== links.projectId)
+      throw httpError(400, "Booking does not belong to the selected unit/project");
+    const bookingSale = await tx.propertySale.findUnique({ where: { bookingId: links.bookingId }, select: { id: true } });
+    if (bookingSale && bookingSale.id !== saleId) throw httpError(409, "This booking already has a sale");
+  }
+  const clash = await tx.propertySale.findFirst({
+    where: { unitId: links.unitId, status: { not: "CANCELLED" }, ...(saleId ? { id: { not: saleId } } : {}) },
+    select: { id: true },
+  });
+  if (clash) throw httpError(409, "This unit already has a sale");
+  return unit;
+}
+
 router.post("/sales", authenticate, async (req: Request, res: Response) => {
   try {
-    const saleNo = `SAL-${Date.now()}`;
-    const saleAmount = Number(req.body.saleAmount || 0);
-    const downPayment = Number(req.body.downPayment || 0);
-    const paidAmount = req.body.paidAmount !== undefined ? Number(req.body.paidAmount || 0) : downPayment;
-    if (downPayment < 0 || downPayment > saleAmount) {
-      return res.status(400).json({ error: "Down payment must be between 0 and sale amount" });
+    const input = parseSaleInput(req.body);
+    const { data, saleAmount, downPayment, paidAmount } = input;
+    const due = saleAmount - paidAmount;
+    // Validate installment terms up front so a bad count/amount/date fails
+    // the whole sale instead of silently skipping the schedule.
+    let schedule: ReturnType<typeof buildSchedule> | null = null;
+    let count = input.installmentCount ?? undefined;
+    if (!count && input.installmentAmount && due > 0)
+      count = Math.min(Math.ceil(due / input.installmentAmount), MAX_INSTALLMENTS);
+    if (count) {
+      if (due <= 0) throw httpError(400, "Installments need a due amount; this sale is fully paid");
+      const start = input.installmentStartDate || (() => {
+        const d = (data.saleDate as Date | undefined) || new Date();
+        const s = new Date(d); s.setMonth(s.getMonth() + 1); return s;
+      })();
+      schedule = buildSchedule(due, count, start, input.installmentAmount ?? undefined);
     }
-    if (paidAmount > saleAmount) {
-      return res.status(400).json({ error: "Paid amount cannot exceed sale amount" });
-    }
-    req.body.downPayment = downPayment;
-    if (req.body.installmentCount !== undefined && req.body.installmentCount !== null && req.body.installmentCount !== "")
-      req.body.installmentCount = Number(req.body.installmentCount); else delete req.body.installmentCount;
-    if (req.body.installmentAmount !== undefined && req.body.installmentAmount !== null && req.body.installmentAmount !== "")
-      req.body.installmentAmount = Number(req.body.installmentAmount); else delete req.body.installmentAmount;
-
-    const { installmentStartDate, ...saleBody } = req.body;
-    const sale = await prisma.$transaction(async (tx) => {
-      saleBody.customerPhone = await resolveCustomerPhone(tx, saleBody);
+    const sale = await prisma.$transaction(async (tx: any) => {
+      const unit = await checkSaleLinks(tx, {
+        projectId: data.projectId as string, unitId: data.unitId as string,
+        bookingId: (data.bookingId as string | null | undefined) ?? null,
+      });
+      const customerPhone = await resolveCustomerPhone(tx, data);
       const created = await tx.propertySale.create({
         data: {
-          ...saleBody,
-          saleNo,
-          saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
-          saleAmount,
-          paidAmount,
-          dueAmount: saleAmount - paidAmount,
+          ...data, customerPhone,
+          saleNo: `SAL-${Date.now()}`,
+          saleDate: (data.saleDate as Date | undefined) || new Date(),
+          saleAmount, downPayment, paidAmount, dueAmount: due,
+          installmentCount: count ?? null,
+          installmentAmount: input.installmentAmount ?? null,
           status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
         },
       });
-      await tx.propertyUnit.update({ where: { id: req.body.unitId }, data: { status: "SOLD" } });
-      if (req.body.bookingId)
-        await tx.propertyBooking.update({ where: { id: req.body.bookingId }, data: { status: "CONVERTED" } });
-      // Auto monthly installment schedule when count given and due remains.
-      const count = Number(req.body.installmentCount || 0);
-      const due = saleAmount - paidAmount;
-      if (count > 0 && due > 0) {
-        const unit = await tx.propertyUnit.findUnique({ where: { id: req.body.unitId }, select: { unitNo: true } });
-        const start = installmentStartDate ? new Date(installmentStartDate) : (() => { const d = req.body.saleDate ? new Date(req.body.saleDate) : new Date(); d.setMonth(d.getMonth() + 1); return d; })();
+      await tx.propertyUnit.update({ where: { id: created.unitId }, data: { status: "SOLD" } });
+      if (created.bookingId)
+        await tx.propertyBooking.update({ where: { id: created.bookingId }, data: { status: "CONVERTED" } });
+      if (schedule) {
         await tx.installment.create({
           data: {
             client: created.customerName, clientPhone: created.customerPhone, projectId: created.projectId,
-            unit: unit?.unitNo || "", saleId: created.id, unitId: created.unitId, downPayment,
-            totalAmount: due, paid: 0,
-            schedule: { create: buildSchedule(due, count, start, Number(req.body.installmentAmount || 0) || undefined) },
+            unit: unit.unitNo, saleId: created.id, unitId: created.unitId, downPayment,
+            totalAmount: due, paid: 0, schedule: { create: schedule },
           },
         });
       }
       return created;
     });
-
     res.status(201).json({ success: true, data: sale });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
 router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
   try {
-    const existing = await prisma.propertySale.findUnique({
-      where: { id: req.params.id as string },
-    });
+    const existing = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
     if (!existing) return res.status(404).json({ error: "Sale not found" });
-
-    const saleAmount = req.body.saleAmount !== undefined ? Number(req.body.saleAmount || 0) : existing.saleAmount;
-    const paidAmount = req.body.paidAmount !== undefined ? Number(req.body.paidAmount || 0) : existing.paidAmount;
-    if (paidAmount > saleAmount) {
-      return res.status(400).json({ error: "Paid amount cannot exceed sale amount" });
-    }
-
-    const sale = await prisma.$transaction(async (tx) => {
-      req.body.customerPhone = await resolveCustomerPhone(tx, {
-        customerPhone: req.body.customerPhone || existing.customerPhone,
-        bookingId: req.body.bookingId || existing.bookingId,
-        unitId: req.body.unitId || existing.unitId,
-        customerName: req.body.customerName || existing.customerName,
+    if (existing.status === "CANCELLED")
+      return res.status(400).json({ error: "A cancelled sale cannot be edited" });
+    const input = parseSaleInput(req.body, existing);
+    const { data, saleAmount, downPayment, paidAmount } = input;
+    const sale = await prisma.$transaction(async (tx: any) => {
+      const projectId = (data.projectId as string | undefined) ?? existing.projectId;
+      const unitId = (data.unitId as string | undefined) ?? existing.unitId;
+      const bookingId = data.bookingId !== undefined ? (data.bookingId as string | null) : existing.bookingId;
+      const unit = await checkSaleLinks(tx, { projectId, unitId, bookingId }, existing.id);
+      const customerPhone = await resolveCustomerPhone(tx, {
+        customerPhone: (data.customerPhone as string | null | undefined) || existing.customerPhone,
+        bookingId, unitId,
+        customerName: (data.customerName as string | undefined) || existing.customerName,
       });
       const upd = await tx.propertySale.update({
-        where: { id: req.params.id as string },
+        where: { id: existing.id },
         data: {
-          ...req.body,
-          saleDate: req.body.saleDate ? new Date(req.body.saleDate) : undefined,
-          saleAmount,
-          paidAmount,
-          dueAmount: saleAmount - paidAmount,
+          ...data, projectId, unitId, bookingId, customerPhone,
+          saleDate: (data.saleDate as Date | undefined) ?? existing.saleDate,
+          saleAmount, downPayment, paidAmount, dueAmount: saleAmount - paidAmount,
+          installmentCount: input.installmentCount ?? null,
+          installmentAmount: input.installmentAmount ?? null,
           status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
         },
       });
@@ -858,23 +920,17 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
       await allocateToSchedule(tx, upd, paidAmount - existing.paidAmount);
       await reconcileSchedule(tx, upd);
       if (upd.customerPhone) await tx.installment.updateMany({ where: { saleId: upd.id }, data: { clientPhone: upd.customerPhone } });
+      if (unitId !== existing.unitId || projectId !== existing.projectId) {
+        await tx.propertyUnit.update({ where: { id: existing.unitId }, data: { status: "AVAILABLE" } });
+        await tx.propertyUnit.update({ where: { id: unitId }, data: { status: "SOLD" } });
+        await tx.installment.updateMany({ where: { saleId: upd.id }, data: { unitId, unit: unit.unitNo, projectId } });
+        await (tx as any).materialChoice.updateMany({ where: { saleId: upd.id }, data: { unitId, projectId } });
+      }
       return upd;
     });
-
-    if (req.body.unitId && req.body.unitId !== existing.unitId) {
-      await prisma.propertyUnit.update({
-        where: { id: existing.unitId },
-        data: { status: "AVAILABLE" },
-      });
-      await prisma.propertyUnit.update({
-        where: { id: req.body.unitId as string },
-        data: { status: "SOLD" },
-      });
-    }
-
     res.json({ success: true, data: sale });
-  } catch {
-    res.status(500).json({ error: "Server error" });
+  } catch (err: unknown) {
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
@@ -917,61 +973,63 @@ router.get("/sales/:id/installment-plan", authenticate, async (req: Request, res
   try {
     const sale = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
     if (!sale) return res.status(404).json({ error: "Sale not found" });
-    await prisma.$transaction(async (tx) => reconcileSchedule(tx, sale));
-    const plan = await prisma.installment.findFirst({
-      where: { OR: [{ saleId: sale.id }, { unitId: sale.unitId }] },
-      include: { schedule: { orderBy: { dueDate: "asc" } }, project: { select: { name: true } } },
-      orderBy: { createdAt: "desc" },
-    });
+    await prisma.$transaction(async (tx: any) => reconcileSchedule(tx, sale));
+    const plan = await findPlanForSale(prisma, sale);
     if (!plan) return res.json({ success: true, data: null });
+    const project = await prisma.project.findUnique({ where: { id: plan.projectId }, select: { name: true } });
     const now = new Date();
-    res.json({ success: true, data: { ...plan,
+    res.json({ success: true, data: { ...plan, project,
       clientPhone: plan.clientPhone || sale.customerPhone || await resolveCustomerPhone(prisma, sale),
-      schedule: plan.schedule.map((r) => ({ ...r, remaining: Math.max(r.amount - r.paidAmount, 0),
-        overdue: r.status !== "paid" && r.dueDate < now,
-        daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0 })) } });
-  } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
+      schedule: plan.schedule.map((r: any) => ({ ...r, remaining: scheduleRemaining(r),
+        overdue: scheduleRemaining(r) > 0 && r.dueDate < now,
+        daysOverdue: scheduleRemaining(r) > 0 && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0 })) } });
+  } catch (err: unknown) { res.status(errorStatus(err, 500)).json({ error: (err as Error).message }); }
 });
 
 // POST /api/real-estate/sales/:id/installment-plan
 router.post("/sales/:id/installment-plan", authenticate, async (req: Request, res: Response) => {
   try {
+    const b = asRecord(req.body ?? {});
     const sale = await prisma.propertySale.findUnique({
       where: { id: req.params.id as string },
-      include: {
-        project: { select: { id: true, name: true } },
-        unit: { select: { unitNo: true } },
-      },
+      include: { unit: { select: { unitNo: true } } },
     });
-
     if (!sale) return res.status(404).json({ error: "Sale not found" });
-    if (sale.dueAmount <= 0) return res.status(400).json({ error: "This sale has no due amount for installments" });
-
-    const existingPlan = await prisma.installment.findFirst({ where: { saleId: sale.id } });
-    if (existingPlan) return res.status(409).json({ error: "Installment plan already exists for this sale" });
-    const months = Math.max(parseInt(String(req.body.months || sale.installmentCount || 6), 10), 1);
-    const startDate = req.body.startDate ? new Date(req.body.startDate) : new Date();
-    const schedule = buildSchedule(sale.dueAmount, months, startDate, Number(req.body.amount || sale.installmentAmount || 0) || undefined);
-
-    const installment = await prisma.installment.create({
-      data: {
-        client: sale.customerName,
-        clientPhone: await resolveCustomerPhone(prisma, sale),
-        projectId: sale.project.id,
-        unit: sale.unit.unitNo,
-        saleId: sale.id,
-        unitId: sale.unitId,
-        downPayment: sale.downPayment,
-        totalAmount: sale.dueAmount,
-        paid: 0,
-        schedule: { create: schedule },
-      },
-      include: { schedule: true, project: { select: { name: true } } },
+    if (sale.status === "CANCELLED") return res.status(400).json({ error: "A cancelled sale cannot have an installment plan" });
+    const due = sale.saleAmount - sale.paidAmount;
+    if (due <= 0) return res.status(400).json({ error: "This sale has no due amount for installments" });
+    const monthsRaw = b.months ?? b.installmentCount ?? sale.installmentCount ?? 6;
+    const months = finiteNumber(monthsRaw, "months", { min: 1, max: MAX_INSTALLMENTS, integer: true });
+    const amountRaw = b.amount ?? b.installmentAmount ?? sale.installmentAmount ?? undefined;
+    const amount = amountRaw === undefined || amountRaw === null || amountRaw === ""
+      ? undefined : finiteNumber(amountRaw, "amount", { min: 0, exclusiveMin: true });
+    const startDate = b.startDate !== undefined && b.startDate !== null && b.startDate !== ""
+      ? validDate(b.startDate, "startDate") : new Date();
+    const schedule = buildSchedule(due, months, startDate, amount);
+    const installment = await prisma.$transaction(async (tx: any) => {
+      // Re-check inside the transaction: a unit-only legacy plan counts too,
+      // otherwise collect/overdue would split across two plans.
+      const existingPlan = await findPlanForSale(tx, sale);
+      if (existingPlan) throw httpError(409, "Installment plan already exists for this sale");
+      return tx.installment.create({
+        data: {
+          client: sale.customerName,
+          clientPhone: await resolveCustomerPhone(tx, sale),
+          projectId: sale.projectId,
+          unit: sale.unit.unitNo,
+          saleId: sale.id,
+          unitId: sale.unitId,
+          downPayment: sale.downPayment,
+          totalAmount: due,
+          paid: 0,
+          schedule: { create: schedule },
+        },
+        include: { schedule: true, project: { select: { name: true } } },
+      });
     });
-
     res.status(201).json({ success: true, data: installment });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
@@ -979,12 +1037,16 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
 // allocates oldest-first across unpaid/partial kisti (partial supported).
 router.post("/sales/:id/collect", authenticate, async (req: Request, res: Response) => {
   try {
-    const amount = Number(req.body.amount || 0);
-    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: "Collection amount must be greater than zero" });
-    const sale = await prisma.propertySale.findUnique({ where: { id: req.params.id as string } });
-    if (!sale) return res.status(404).json({ error: "Sale not found" });
-    if (amount > sale.dueAmount) return res.status(400).json({ error: `Collection exceeds due amount (${sale.dueAmount})` });
-    const updated = await prisma.$transaction(async (tx) => {
+    const b = asRecord(req.body ?? {});
+    const amount = finiteNumber(b.amount, "amount", { min: 0, exclusiveMin: true });
+    const updated = await prisma.$transaction(async (tx: any) => {
+      // Re-read inside the transaction so two simultaneous collects cannot
+      // both pass the due check against the same stale balance.
+      const sale = await tx.propertySale.findUnique({ where: { id: req.params.id as string } });
+      if (!sale) throw httpError(404, "Sale not found");
+      if (sale.status === "CANCELLED") throw httpError(400, "Cannot collect against a cancelled sale");
+      const due = sale.saleAmount - sale.paidAmount;
+      if (amount > due) throw httpError(400, `Collection exceeds due amount (${due})`);
       const paidAmount = sale.paidAmount + amount;
       const upd = await tx.propertySale.update({
         where: { id: sale.id },
@@ -995,107 +1057,320 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
 
 // ---- Project Hub + Material Choices + Demo seed ----
 const mc = () => (prisma as any).materialChoice;
+
+// Project/unit/sale links on a material choice must exist and belong
+// together; customerName is derived from the sale when not given.
+async function checkMaterialLinks(input: { projectId: string; unitId?: string | null; saleId?: string | null; customerName?: string | null }) {
+  const project = await prisma.project.findUnique({ where: { id: input.projectId }, select: { id: true } });
+  if (!project) throw httpError(400, "Project not found");
+  if (input.unitId) {
+    const unit = await prisma.propertyUnit.findUnique({ where: { id: input.unitId }, select: { projectId: true } });
+    if (!unit) throw httpError(400, "Unit not found");
+    if (unit.projectId !== input.projectId) throw httpError(400, "Unit does not belong to the selected project");
+  }
+  if (input.saleId) {
+    const sale = await prisma.propertySale.findUnique({
+      where: { id: input.saleId },
+      select: { projectId: true, unitId: true, customerName: true },
+    });
+    if (!sale) throw httpError(400, "Sale not found");
+    if (sale.projectId !== input.projectId) throw httpError(400, "Sale does not belong to the selected project");
+    if (input.unitId && sale.unitId !== input.unitId) throw httpError(400, "Sale does not belong to the selected unit");
+    if (!input.unitId) input.unitId = sale.unitId;
+    if (!input.customerName) input.customerName = sale.customerName;
+  }
+  return input;
+}
+
+async function enrichMaterials(rows: any[]) {
+  const unitIds = [...new Set(rows.map((r) => r.unitId).filter(Boolean))];
+  const units = unitIds.length
+    ? await prisma.propertyUnit.findMany({ where: { id: { in: unitIds } }, select: { id: true, unitNo: true } })
+    : [];
+  const unitNoById = new Map(units.map((u: any) => [u.id, u.unitNo]));
+  return rows.map((r) => enrichMaterialChoice(r, unitNoById));
+}
+
 router.get("/material-choices", authenticate, async (req: Request, res: Response) => {
-  const where: any = {};
-  if (req.query.projectId) where.projectId = String(req.query.projectId);
-  if (req.query.unitId) where.unitId = String(req.query.unitId);
-  res.json({ success: true, data: await mc().findMany({ where, orderBy: { createdAt: "desc" } }) });
+  try {
+    const where: any = {};
+    if (req.query.projectId) where.projectId = String(req.query.projectId);
+    if (req.query.unitId) where.unitId = String(req.query.unitId);
+    if (req.query.saleId) where.saleId = String(req.query.saleId);
+    const statusFilter = req.query.status
+      ? normalizeMaterialStatus(String(req.query.status)) : null;
+    const rows = await mc().findMany({ where, orderBy: { createdAt: "desc" } });
+    // Filter in memory: legacy rows hold lowercase statuses (requested/
+    // approved/done) that a DB equality filter on the canonical value misses.
+    const filtered = statusFilter
+      ? rows.filter((r: any) => enrichMaterialChoice(r).status === statusFilter)
+      : rows;
+    res.json({ success: true, data: await enrichMaterials(filtered) });
+  } catch (e: any) { res.status(errorStatus(e, 500)).json({ error: e.message }); }
 });
+
 router.post("/material-choices", authenticate, async (req: Request, res: Response) => {
   try {
-    const b = req.body;
-    if (!b.projectId || !b.itemName) return res.status(400).json({ error: "projectId and itemName required" });
-    const data = await mc().create({ data: { projectId: b.projectId, unitId: b.unitId || null, saleId: b.saleId || null, customerName: b.customerName || null, category: b.category || "other", itemName: b.itemName, choiceType: b.choiceType || "standard", extraCost: Number(b.extraCost || 0), status: b.status || "requested", note: b.note || null } });
-    res.status(201).json({ success: true, data });
-  } catch (e: any) { res.status(400).json({ error: e.message }); }
+    const input = parseMaterialChoiceInput(req.body, { partial: false });
+    await checkMaterialLinks(input as { projectId: string });
+    const created = await mc().create({ data: input });
+    res.status(201).json({ success: true, data: (await enrichMaterials([created]))[0] });
+  } catch (e: any) { res.status(errorStatus(e)).json({ error: e.message }); }
 });
+
 router.put("/material-choices/:id", authenticate, async (req: Request, res: Response) => {
-  try { const b = { ...req.body }; if (b.extraCost !== undefined) b.extraCost = Number(b.extraCost || 0); delete b.id;
-    res.json({ success: true, data: await mc().update({ where: { id: req.params.id }, data: b }) });
-  } catch (e: any) { res.status(400).json({ error: e.message }); }
+  try {
+    const existing = await mc().findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ error: "Material choice not found" });
+    const input = parseMaterialChoiceInput(req.body, { partial: true });
+    // Validate the merged links, so moving a choice to another project's
+    // flat/sale is rejected instead of corrupting the hub grouping.
+    const merged = {
+      projectId: input.projectId ?? existing.projectId,
+      unitId: input.unitId !== undefined ? input.unitId : existing.unitId,
+      saleId: input.saleId !== undefined ? input.saleId : existing.saleId,
+      customerName: input.customerName !== undefined ? input.customerName : existing.customerName,
+    };
+    await checkMaterialLinks(merged);
+    const updated = await mc().update({ where: { id: existing.id }, data: { ...input, ...merged } });
+    res.json({ success: true, data: (await enrichMaterials([updated]))[0] });
+  } catch (e: any) { res.status(errorStatus(e)).json({ error: e.message }); }
 });
+
+router.patch("/material-choices/:id/status", authenticate, async (req: Request, res: Response) => {
+  try {
+    const status = normalizeMaterialStatus(asRecord(req.body ?? {}).status);
+    const existing = await mc().findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!existing) return res.status(404).json({ error: "Material choice not found" });
+    const updated = await mc().update({ where: { id: existing.id }, data: { status } });
+    res.json({ success: true, data: (await enrichMaterials([updated]))[0] });
+  } catch (e: any) { res.status(errorStatus(e)).json({ error: e.message }); }
+});
+
 router.delete("/material-choices/:id", authenticate, async (req: Request, res: Response) => {
-  try { await mc().delete({ where: { id: req.params.id } }); res.json({ success: true }); }
-  catch (e: any) { res.status(400).json({ error: e.message }); }
+  try {
+    const existing = await mc().findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!existing) return res.status(404).json({ error: "Material choice not found" });
+    await mc().delete({ where: { id: existing.id } });
+    res.json({ success: true, message: "Material choice deleted" });
+  } catch (e: any) { res.status(errorStatus(e)).json({ error: e.message }); }
 });
 
 router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Response) => {
   try {
-    const projectId = req.params.projectId;
-    const [project, units, sales, bookings, installments, materialChoices] = await Promise.all([
-      prisma.project.findUnique({ where: { id: projectId } }),
+    const projectId = req.params.projectId as string;
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project) return res.status(404).json({ error: "Project not found" });
+    const [units, sales, bookings, installments, rawMaterials] = await Promise.all([
       prisma.propertyUnit.findMany({ where: { projectId }, orderBy: { unitNo: "asc" } }),
       prisma.propertySale.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
       prisma.propertyBooking.findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
       prisma.installment.findMany({ where: { projectId }, include: { schedule: { orderBy: { dueDate: "asc" } } } }),
-      mc().findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }).catch(() => []),
+      mc().findMany({ where: { projectId }, orderBy: { createdAt: "desc" } }),
     ]);
-    if (!project) return res.status(404).json({ error: "Project not found" });
+    const unitNoById = new Map(units.map((u: any) => [u.id, u.unitNo]));
+    const materialChoices = rawMaterials.map((m: any) => enrichMaterialChoice(m, unitNoById));
     const now = new Date();
-    const sched = (saleId?: string, unitId?: string) => installments.filter((i: any) => (saleId && i.saleId === saleId) || (unitId && i.unitId === unitId)).flatMap((i: any) => i.schedule);
-    const enrich = (rows: any[]) => rows.map((r: any) => { const rem = r.amount - r.paidAmount; const overdue = rem > 0 && new Date(r.dueDate) < now; return { ...r, remaining: rem, overdue, daysOverdue: overdue ? Math.floor((now.getTime() - new Date(r.dueDate).getTime()) / 86400000) : 0 }; });
+    const enrich = (rows: any[]) => rows.map((r: any) => {
+      const remaining = scheduleRemaining(r);
+      const overdue = remaining > 0 && new Date(r.dueDate) < now;
+      return { ...r, remaining, overdue, daysOverdue: overdue ? Math.floor((now.getTime() - new Date(r.dueDate).getTime()) / 86400000) : 0 };
+    });
+    // A flat's kisti come from its sale's plan; unit-only legacy plans are a
+    // fallback. Matching both (the old OR) double-counted schedule rows.
+    const schedFor = (sale: any, unitId: string) => {
+      const bySale = sale ? installments.filter((i: any) => i.saleId === sale.id) : [];
+      const plans = bySale.length ? bySale : installments.filter((i: any) => i.unitId === unitId && !i.saleId);
+      return plans.flatMap((i: any) => i.schedule.map((r: any) => ({
+        ...r, installmentId: i.id, client: i.client, clientPhone: i.clientPhone,
+        unit: i.unit || unitNoById.get(unitId) || null, unitId, saleId: i.saleId,
+      })));
+    };
     const unitsOut = units.map((u: any) => {
-      const sale = sales.find((s: any) => s.unitId === u.id && s.status !== "CANCELLED") || null;
-      const booking = bookings.find((b: any) => b.unitId === u.id && b.status === "ACTIVE") || null;
-      const rows = enrich(sched(sale?.id, u.id));
+      const sale = sales.find((x: any) => x.unitId === u.id && x.status !== "CANCELLED") || null;
+      const booking = bookings.find((x: any) => x.unitId === u.id && x.status === "ACTIVE") || null;
+      const rows = enrich(schedFor(sale, u.id));
       const next = rows.find((r: any) => r.remaining > 0) || null;
-      return { ...u, sale, booking, buyer: sale ? { name: sale.customerName, phone: sale.customerPhone, address: sale.customerAddress, nid: sale.customerNid } : booking ? { name: booking.customerName, phone: booking.customerPhone } : null,
-        payment: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.dueAmount, nextKisti: next, kistiBaki: rows.filter((r: any) => r.remaining > 0).length, overdueAmount: rows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0) } : null,
-        schedule: rows, materialChoices: materialChoices.filter((m: any) => m.unitId === u.id) };
+      return { ...u, sale, booking,
+        buyer: sale ? { name: sale.customerName, phone: sale.customerPhone, address: sale.customerAddress, nid: sale.customerNid }
+          : booking ? { name: booking.customerName, phone: booking.customerPhone } : null,
+        payment: sale ? { total: sale.saleAmount, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.saleAmount - sale.paidAmount,
+          nextKisti: next, kistiBaki: rows.filter((r: any) => r.remaining > 0).length,
+          overdueAmount: rows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0) } : null,
+        schedule: rows,
+        materialChoices: materialChoices.filter((m: any) => m.unitId === u.id || (sale && m.saleId === sale.id)) };
     });
     const custMap = new Map<string, any>();
-    for (const u of unitsOut) { if (!u.buyer) continue; const k = u.buyer.name;
-      if (!custMap.has(k)) custMap.set(k, { name: k, phone: u.buyer.phone, address: (u.buyer as any).address, nid: (u.buyer as any).nid, units: [], sales: [], paid: 0, due: 0, downPayment: 0, total: 0, overdueAmount: 0, nextKisti: null, materialChoices: [] });
-      const c = custMap.get(k); c.units.push(u); if (u.sale) { c.sales.push(u.sale); c.paid += u.sale.paidAmount; c.due += u.sale.dueAmount; c.downPayment += u.sale.downPayment; c.total += u.sale.saleAmount; c.overdueAmount += u.payment?.overdueAmount || 0; if (!c.nextKisti || (u.payment?.nextKisti && new Date(u.payment.nextKisti.dueDate) < new Date(c.nextKisti.dueDate))) c.nextKisti = u.payment?.nextKisti || c.nextKisti; }
-      c.materialChoices.push(...u.materialChoices);
+    for (const u of unitsOut) {
+      if (!u.buyer) continue;
+      // Same name + different phone = different customers.
+      const k = `${u.buyer.name}|${u.buyer.phone || ""}`;
+      if (!custMap.has(k)) custMap.set(k, { name: u.buyer.name, phone: u.buyer.phone, address: (u.buyer as any).address, nid: (u.buyer as any).nid, units: [], sales: [], paid: 0, due: 0, downPayment: 0, total: 0, overdueAmount: 0, nextKisti: null, materialChoices: [] });
+      const c = custMap.get(k);
+      c.units.push(u);
+      if (u.sale) {
+        c.sales.push(u.sale); c.paid += u.sale.paidAmount; c.due += u.sale.saleAmount - u.sale.paidAmount;
+        c.downPayment += u.sale.downPayment; c.total += u.sale.saleAmount;
+        c.overdueAmount += u.payment?.overdueAmount || 0;
+        const next = u.payment?.nextKisti;
+        if (next && (!c.nextKisti || new Date(next.dueDate) < new Date(c.nextKisti.dueDate))) c.nextKisti = next;
+      }
+      for (const m of u.materialChoices) if (!c.materialChoices.some((x: any) => x.id === m.id)) c.materialChoices.push(m);
     }
-    const allRows = enrich(installments.flatMap((i: any) => i.schedule.map((r: any) => ({ ...r, client: i.client, clientPhone: i.clientPhone, unit: i.unit, unitId: i.unitId, saleId: i.saleId }))));
-    const totals = { totalFlats: units.length, sold: units.filter((u: any) => u.status === "SOLD" || u.status === "HANDED_OVER").length, booked: units.filter((u: any) => u.status === "BOOKED").length, available: units.filter((u: any) => u.status === "AVAILABLE").length,
-      sellValue: sales.filter((s: any) => s.status !== "CANCELLED").reduce((a: number, s: any) => a + s.saleAmount, 0), collected: sales.reduce((a: number, s: any) => a + s.paidAmount, 0), due: sales.reduce((a: number, s: any) => a + s.dueAmount, 0),
-      overdueAmount: allRows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0), materialExtraCost: materialChoices.reduce((a: number, m: any) => a + (m.extraCost || 0), 0) };
+    // Choices recorded against a customer name only (no flat/sale link yet)
+    // still belong to that customer in the hub.
+    for (const m of materialChoices) {
+      if (m.unitId || m.saleId || !m.customerName) continue;
+      const c = [...custMap.values()].find((x) => x.name === m.customerName);
+      if (c && !c.materialChoices.some((x: any) => x.id === m.id)) c.materialChoices.push(m);
+    }
+    const allRows = enrich(installments.flatMap((i: any) => i.schedule.map((r: any) => ({
+      ...r, installmentId: i.id, client: i.client, clientPhone: i.clientPhone,
+      unit: i.unit || (i.unitId ? unitNoById.get(i.unitId) : null) || null,
+      unitId: i.unitId, saleId: i.saleId, projectId,
+    }))));
+    const liveSales = sales.filter((x: any) => x.status !== "CANCELLED");
+    const totals = {
+      totalFlats: units.length,
+      sold: units.filter((u: any) => u.status === "SOLD" || u.status === "HANDED_OVER").length,
+      booked: units.filter((u: any) => u.status === "BOOKED").length,
+      available: units.filter((u: any) => u.status === "AVAILABLE").length,
+      // Cancelled sales are excluded from every money total, not just sellValue.
+      sellValue: liveSales.reduce((a: number, x: any) => a + x.saleAmount, 0),
+      collected: liveSales.reduce((a: number, x: any) => a + x.paidAmount, 0),
+      due: liveSales.reduce((a: number, x: any) => a + (x.saleAmount - x.paidAmount), 0),
+      overdueAmount: allRows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0),
+      materialExtraCost: materialChoices.reduce((a: number, m: any) => a + (m.extraCost || 0), 0),
+      materialEstimatedCost: materialChoices.reduce((a: number, m: any) => a + (m.estimatedCost || 0), 0),
+    };
     res.json({ success: true, data: { project, totals, units: unitsOut, customers: [...custMap.values()], installments: allRows, materialChoices, sales, bookings } });
-  } catch (e: any) { res.status(400).json({ error: e.message }); }
+  } catch (e: any) { res.status(errorStatus(e, 500)).json({ error: e.message }); }
 });
+
+// Demo material details: brand/color/spec/qty/cost for every seeded choice,
+// so the Materials table never shows blank Brand/Qty/Est. Cost columns.
+// estimatedCost = full estimate, extraCost = amount above standard.
+const DEMO_MATERIALS: Record<string, any> = {
+  "premium marble tiles": { category: "Tiles", choice: "Marble finish 24x24", choiceType: "premium", brand: "RAK Ceramics", color: "Ivory Marble", specification: "24x24 inch, glossy", quantity: 1250, unitName: "sft", estimatedCost: 650000, extraCost: 350000, status: "CONFIRMED" },
+  "premium sanitary": { category: "Sanitary", choice: "Premium fittings set", choiceType: "premium", brand: "Grohe", color: "Chrome", specification: "Wall-hung WC + rain shower", quantity: 2, unitName: "set", estimatedCost: 220000, extraCost: 120000, status: "PENDING" },
+  "no tiles": { category: "Tiles", choice: "Customer own arrangement", choiceType: "none", brand: "Own arrangement", color: "—", specification: "Tiles not supplied by developer", quantity: 1250, unitName: "sft", estimatedCost: 0, extraCost: 0, status: "CONFIRMED" },
+  "premium paint": { category: "Paint", choice: "Premium emulsion", choiceType: "premium", brand: "Berger", color: "Off White", specification: "Luxury silk emulsion, 2 coat", quantity: 45, unitName: "litre", estimatedCost: 160000, extraCost: 80000, status: "PENDING" },
+  "modular kitchen": { category: "Kitchen", choice: "Modular cabinet with quartz top", choiceType: "custom", brand: "Hettich", color: "Matte Grey", specification: "Soft-close fittings, quartz countertop", quantity: 1, unitName: "set", estimatedCost: 650000, extraCost: 450000, status: "CONFIRMED" },
+  "solid teak": { category: "Door", choice: "Solid teak main door", choiceType: "premium", brand: "Local teak", color: "Natural Teak", specification: "Solid teak, 42 inch with frame", quantity: 1, unitName: "pcs", estimatedCost: 250000, extraCost: 150000, status: "INSTALLED" },
+  "standard tiles": { category: "Tiles", choice: "Standard 16x16 tiles", choiceType: "standard", brand: "Mir Ceramics", color: "Beige", specification: "16x16 inch, matte", quantity: 1850, unitName: "sft", estimatedCost: 370000, extraCost: 0, status: "CONFIRMED" },
+};
+
+function demoMaterialDetail(itemName: string) {
+  const key = Object.keys(DEMO_MATERIALS).find((k) => itemName.toLowerCase().includes(k));
+  return key ? DEMO_MATERIALS[key] : null;
+}
+
+// Fill only the missing display fields on already-seeded demo rows (the live
+// demo was seeded before brand/qty/cost columns existed). Existing values
+// Henry may have edited are never overwritten.
+async function backfillDemoMaterials(projectId: string) {
+  const [rows, sales] = await Promise.all([
+    mc().findMany({ where: { projectId } }),
+    prisma.propertySale.findMany({ where: { projectId }, select: { id: true, unitId: true, customerName: true } }),
+  ]);
+  let updated = 0;
+  for (const row of rows) {
+    const detail = demoMaterialDetail(String(row.itemName || ""));
+    const patch: Record<string, unknown> = {};
+    if (detail) {
+      for (const field of ["category", "choice", "choiceType", "brand", "color", "specification", "quantity", "unitName"] as const) {
+        if (row[field] === null || row[field] === undefined || row[field] === "" ||
+            (field === "category" && ["other", String(detail.category).toLowerCase()].includes(String(row.category).toLowerCase()))) {
+          patch[field] = detail[field];
+        }
+      }
+      if (!row.estimatedCost && detail.estimatedCost) patch.estimatedCost = detail.estimatedCost;
+      if (!row.extraCost && detail.extraCost) patch.extraCost = detail.extraCost;
+    }
+    // Normalize legacy statuses (requested/approved/done) for hub filters.
+    try {
+      const status = normalizeMaterialStatus(row.status || "PENDING");
+      if (status !== row.status) patch.status = status;
+    } catch { /* unknown legacy status: leave it visible, do not guess */ }
+    if (!row.unitId || !row.saleId || !row.customerName) {
+      const sale = sales.find((x: any) => x.id === row.saleId)
+        || sales.find((x: any) => x.unitId === row.unitId)
+        || sales.find((x: any) => row.customerName && x.customerName === row.customerName);
+      if (sale) {
+        if (!row.unitId) patch.unitId = sale.unitId;
+        if (!row.saleId) patch.saleId = sale.id;
+        if (!row.customerName) patch.customerName = sale.customerName;
+      }
+    }
+    if (Object.keys(patch).length) {
+      await mc().update({ where: { id: row.id }, data: patch });
+      updated += 1;
+    }
+  }
+  return updated;
+}
 
 router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => {
   try {
     let project = await prisma.project.findFirst({ where: { name: "HET Khadeza (Demo)" } });
-    if (project) { const c = await prisma.propertyUnit.count({ where: { projectId: project.id } }); if (c >= 8) return res.json({ success: true, data: { projectId: project.id, already: true } }); }
+    if (project) {
+      const c = await prisma.propertyUnit.count({ where: { projectId: project.id } });
+      if (c >= 8) {
+        // Already seeded (possibly before brand/qty/cost existed): heal the
+        // material rows in place instead of returning with blank columns.
+        const backfilled = await backfillDemoMaterials(project.id);
+        return res.json({ success: true, data: { projectId: project.id, already: true, backfilled } });
+      }
+    }
     if (!project) project = await prisma.project.create({ data: { name: "HET Khadeza (Demo)", location: "Jolshiri Abashon, Dhaka", type: "Residential", status: "ACTIVE", budget: 120000000, startDate: new Date("2026-01-01"), endDate: new Date("2028-12-31"), manager: "Henry Joy Saha", totalUnits: 8, description: "Demo project for sir presentation - 8 flats" } });
-    const flats = [["A1","1",1250,8500000],["A2","1",1250,8500000],["B1","2",1450,9800000],["B2","2",1450,9800000],["C1","3",1650,11200000],["C2","3",1650,11200000],["D1","4",1850,12800000],["D2","4",1850,12800000]];
+    const flats = [["A1", "1", 1250, 8500000], ["A2", "1", 1250, 8500000], ["B1", "2", 1450, 9800000], ["B2", "2", 1450, 9800000], ["C1", "3", 1650, 11200000], ["C2", "3", 1650, 11200000], ["D1", "4", 1850, 12800000], ["D2", "4", 1850, 12800000]];
     const buyers = [
-      { unit: "A1", name: "Demo Buyer Rahim Uddin", phone: "01711111111", down: 1700000, monthsAgo: 4, choices: [["tiles","Premium marble tiles","premium",350000,"approved","Dami tiles nibe"],["sanitary","Premium sanitary fittings","premium",120000,"requested",""]] },
-      { unit: "B1", name: "Demo Buyer Fatema Begum", phone: "01722222222", down: 2000000, monthsAgo: 2, choices: [["tiles","No tiles - own arrangement","none",0,"approved","Tiles lagabe na"],["paint","Premium paint","premium",80000,"requested",""]] },
-      { unit: "C1", name: "Demo Buyer Tanvir Ahmed", phone: "01733333333", down: 2500000, monthsAgo: 1, choices: [["kitchen","Modular kitchen cabinet","custom",450000,"approved",""],["door","Solid teak main door","premium",150000,"done",""]] },
-      { unit: "D1", name: "Demo Buyer Sharmin Akter", phone: "01744444444", down: 3000000, monthsAgo: 0, choices: [["tiles","Standard tiles","standard",0,"approved",""]] },
+      { unit: "A1", name: "Demo Buyer Rahim Uddin", phone: "01711111111", down: 1700000, monthsAgo: 4, items: [["Premium marble tiles", "Dami tiles nibe"], ["Premium sanitary fittings", ""]] },
+      { unit: "B1", name: "Demo Buyer Fatema Begum", phone: "01722222222", down: 2000000, monthsAgo: 2, items: [["No tiles - own arrangement", "Tiles lagabe na"], ["Premium paint", ""]] },
+      { unit: "C1", name: "Demo Buyer Tanvir Ahmed", phone: "01733333333", down: 2500000, monthsAgo: 1, items: [["Modular kitchen cabinet", ""], ["Solid teak main door", ""]] },
+      { unit: "D1", name: "Demo Buyer Sharmin Akter", phone: "01744444444", down: 3000000, monthsAgo: 0, items: [["Standard tiles", ""]] },
     ];
     for (const [unitNo, floor, size, price] of flats as any[]) {
       let unit = await prisma.propertyUnit.findFirst({ where: { projectId: project.id, unitNo } });
       if (!unit) unit = await prisma.propertyUnit.create({ data: { unitNo, floor, size, sizeUnit: "SFT", facing: "South", type: "FLAT", price, status: "AVAILABLE", projectId: project.id } });
       const b = buyers.find((x) => x.unit === unitNo); if (!b) continue;
-      const existingSale = await prisma.propertySale.findFirst({ where: { unitId: unit.id } }); if (existingSale) continue;
-      const saleDate = new Date(); saleDate.setMonth(saleDate.getMonth() - b.monthsAgo);
-      const booking = await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, bookingAmount: 200000, status: "CONVERTED", projectId: project.id, unitId: unit.id } });
-      const due = price - b.down; const count = 36; const per = Math.round(due / count);
-      const sale = await prisma.propertySale.create({ data: { saleNo: `SAL-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, customerAddress: "Dhaka, Bangladesh", saleDate, saleAmount: price, downPayment: b.down, paidAmount: b.down, dueAmount: due, installmentCount: count, installmentAmount: per, status: "PARTIAL", projectId: project.id, unitId: unit.id, bookingId: booking.id } });
-      await prisma.propertyUnit.update({ where: { id: unit.id }, data: { status: "SOLD" } });
-      const start = new Date(saleDate); start.setMonth(start.getMonth() + 1);
-      await prisma.installment.create({ data: { client: b.name, clientPhone: b.phone, projectId: project.id, unit: unitNo, saleId: sale.id, unitId: unit.id, downPayment: b.down, totalAmount: due, paid: 0, schedule: { create: buildSchedule(due, count, start, per) } } });
-      for (const [category, itemName, choiceType, extraCost, status, note] of b.choices as any[])
-        await mc().create({ data: { projectId: project.id, unitId: unit.id, saleId: sale.id, customerName: b.name, category, itemName, choiceType, extraCost, status, note: note || null } });
+      let sale = await prisma.propertySale.findFirst({ where: { unitId: unit.id } });
+      if (!sale) {
+        const saleDate = new Date(); saleDate.setMonth(saleDate.getMonth() - b.monthsAgo);
+        let booking = await prisma.propertyBooking.findFirst({ where: { unitId: unit.id, customerName: b.name } });
+        if (!booking) booking = await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, bookingAmount: 200000, status: "CONVERTED", projectId: project.id, unitId: unit.id } });
+        const due = price - b.down; const count = 36; const per = Math.round(due / count);
+        sale = await prisma.propertySale.create({ data: { saleNo: `SAL-DEMO-${unitNo}-${Date.now()}`, customerName: b.name, customerPhone: b.phone, customerAddress: "Dhaka, Bangladesh", saleDate, saleAmount: price, downPayment: b.down, paidAmount: b.down, dueAmount: due, installmentCount: count, installmentAmount: per, status: "PARTIAL", projectId: project.id, unitId: unit.id, bookingId: booking.id } });
+        await prisma.propertyUnit.update({ where: { id: unit.id }, data: { status: "SOLD" } });
+        const start = new Date(saleDate); start.setMonth(start.getMonth() + 1);
+        const existingPlan = await prisma.installment.findFirst({ where: { saleId: sale.id } });
+        if (!existingPlan) await prisma.installment.create({ data: { client: b.name, clientPhone: b.phone, projectId: project.id, unit: unitNo, saleId: sale.id, unitId: unit.id, downPayment: b.down, totalAmount: due, paid: 0, schedule: { create: buildSchedule(due, count, start, per) } } });
+      }
+      for (const [itemName, note] of b.items as any[]) {
+        const detail = demoMaterialDetail(itemName) || {};
+        const existingChoice = await mc().findFirst({ where: { projectId: project.id, unitId: unit.id, itemName } });
+        if (!existingChoice) {
+          await mc().create({ data: { projectId: project.id, unitId: unit.id, saleId: sale.id, customerName: b.name, itemName, note: note || null, ...detail } });
+        }
+      }
     }
     // one booked flat
     const a2 = await prisma.propertyUnit.findFirst({ where: { projectId: project.id, unitNo: "A2" } });
-    if (a2 && a2.status === "AVAILABLE") { await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-A2-${Date.now()}`, customerName: "Demo Buyer Kamal Hossain", customerPhone: "01755555555", bookingAmount: 200000, status: "ACTIVE", projectId: project.id, unitId: a2.id } }); await prisma.propertyUnit.update({ where: { id: a2.id }, data: { status: "BOOKED" } }); }
-    res.json({ success: true, data: { projectId: project.id } });
-  } catch (e: any) { res.status(400).json({ error: e.message }); }
+    if (a2 && a2.status === "AVAILABLE") {
+      const existingBooking = await prisma.propertyBooking.findFirst({ where: { unitId: a2.id, status: "ACTIVE" } });
+      if (!existingBooking) await prisma.propertyBooking.create({ data: { bookingNo: `BK-DEMO-A2-${Date.now()}`, customerName: "Demo Buyer Kamal Hossain", customerPhone: "01755555555", bookingAmount: 200000, status: "ACTIVE", projectId: project.id, unitId: a2.id } });
+      await prisma.propertyUnit.update({ where: { id: a2.id }, data: { status: "BOOKED" } });
+    }
+    const backfilled = await backfillDemoMaterials(project.id);
+    res.json({ success: true, data: { projectId: project.id, backfilled } });
+  } catch (e: any) { res.status(errorStatus(e, 500)).json({ error: e.message }); }
 });
 
 export default router;
