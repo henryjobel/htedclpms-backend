@@ -15,7 +15,7 @@
     "prisma:studio": "prisma studio",
     "prisma:seed": "ts-node --transpile-only prisma/seed.ts",
     "prisma:reset-production": "ts-node --transpile-only prisma/production-reset.ts",
-    "test": "node -r ts-node/register/transpile-only --test tests/real-estate-validation.test.ts"
+    "test": "node -r ts-node/register/transpile-only --test tests/real-estate-validation.test.ts tests/unit-summary.test.ts"
   },
   "keywords": [],
   "author": "",
