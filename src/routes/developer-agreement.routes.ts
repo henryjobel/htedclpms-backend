@@ -36,14 +36,14 @@ router.put("/:id", authenticate, async (req: Request, res: Response) => {
       const project = await prisma.project.findUnique({ where: { id: data.projectId }, select: { id: true } });
       if (!project) return res.status(400).json({ error: "Selected project not found" });
     }
-    const updated = await prisma.developerAgreement.update({ where: { id: req.params.id }, data, include });
+    const updated = await prisma.developerAgreement.update({ where: { id: req.params.id as string }, data, include });
     res.json({ success: true, data: updated });
   } catch (e) { res.status(400).json({ error: (e as Error).message }); }
 });
 
 router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
-    await prisma.developerAgreement.delete({ where: { id: req.params.id } });
+    await prisma.developerAgreement.delete({ where: { id: req.params.id as string } });
     res.json({ success: true });
   } catch (e) { res.status(400).json({ error: (e as Error).message }); }
 });
