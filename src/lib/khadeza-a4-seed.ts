@@ -12,7 +12,7 @@ export const KHADEZA_A4 = {
   downPayment: 10000000, // 1,00,00,000 paid
   buyerName: "Demo Buyer (Dummy)",
   description:
-    "Dummy data (deed schedule): 4th floor, 2850 sft. Downpayment paid, baki milestone installment-e.",
+    "Dummy data (deed schedule): 4th floor, 2850 sft. Down payment paid; the balance is payable in milestone installments.",
   // Milestone installments; amounts sum to total - downPayment = 1,40,00,000.
   // Registration row has no month in the doc summary, so it is placed at
   // 24 months (after the 18-month row) and labelled as registration.

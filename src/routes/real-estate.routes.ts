@@ -527,11 +527,11 @@ router.patch("/units/:id/status", authenticate, async (req: Request, res: Respon
   } catch (err: unknown) { res.status(400).json({ error: (err as Error).message }); }
 });
 
-// GET /api/real-estate/overdue-installments — unpaid/partial kisti past due date
+// GET /api/real-estate/overdue-installments — unpaid/partial installments past due date
 router.get("/overdue-installments", authenticate, async (_req: Request, res: Response) => {
   try {
     const now = new Date();
-    // Heal any plan whose Paid Amount edit was never allocated to kisti.
+    // Heal any plan whose Paid Amount edit was never allocated to installments.
     const saleIds = (await prisma.installment.findMany({ where: { saleId: { not: null } }, select: { saleId: true } }))
       .map((x) => x.saleId).filter(Boolean) as string[];
     if (saleIds.length) {
@@ -934,7 +934,7 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
           status: paidAmount >= saleAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE",
         },
       });
-      // Paid Amount edit = collection: allocate delta to kisti schedule
+      // Paid Amount edit = collection: allocate delta to the installment schedule
       // (oldest-first, partial ok; decrease reverses newest-first), then
       // reconcile any older unallocated edit. Also sync buyer phone.
       await allocateToSchedule(tx, upd, paidAmount - existing.paidAmount);
@@ -1054,7 +1054,7 @@ router.post("/sales/:id/installment-plan", authenticate, async (req: Request, re
 });
 
 // POST /api/real-estate/sales/:id/collect — record a collection against a sale;
-// allocates oldest-first across unpaid/partial kisti (partial supported).
+// allocates oldest-first across unpaid/partial installments (partial supported).
 router.post("/sales/:id/collect", authenticate, async (req: Request, res: Response) => {
   try {
     const b = asRecord(req.body ?? {});
@@ -1203,7 +1203,7 @@ router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Re
       const overdue = remaining > 0 && new Date(r.dueDate) < now;
       return { ...r, remaining, overdue, daysOverdue: overdue ? Math.floor((now.getTime() - new Date(r.dueDate).getTime()) / 86400000) : 0 };
     });
-    // A flat's kisti come from its sale's plan; unit-only legacy plans are a
+    // A flat's installments come from its sale's plan; unit-only legacy plans are a
     // fallback. Matching both (the old OR) double-counted schedule rows.
     const schedFor = (sale: any, unitId: string) => {
       const bySale = sale ? installments.filter((i: any) => i.saleId === sale.id) : [];
@@ -1413,7 +1413,7 @@ router.post("/seed-demo", authenticate, async (_req: Request, res: Response) => 
     const flats = [["A1", "1", 1250, 8500000], ["A2", "1", 1250, 8500000], ["B1", "2", 1450, 9800000], ["B2", "2", 1450, 9800000], ["C1", "3", 1650, 11200000], ["C2", "3", 1650, 11200000], ["D1", "4", 1850, 12800000], ["D2", "4", 1850, 12800000]];
     const buyers = [
       { unit: "A1", name: "Demo Buyer Rahim Uddin", phone: "01711111111", down: 1700000, monthsAgo: 4, items: [["Premium marble tiles", "Dami tiles nibe"], ["Premium sanitary fittings", ""]] },
-      { unit: "B1", name: "Demo Buyer Fatema Begum", phone: "01722222222", down: 2000000, monthsAgo: 2, items: [["No tiles - own arrangement", "Tiles lagabe na"], ["Premium paint", ""]] },
+      { unit: "B1", name: "Demo Buyer Fatema Begum", phone: "01722222222", down: 2000000, monthsAgo: 2, items: [["No tiles - own arrangement", "Will not install tiles"], ["Premium paint", ""]] },
       { unit: "C1", name: "Demo Buyer Tanvir Ahmed", phone: "01733333333", down: 2500000, monthsAgo: 1, items: [["Modular kitchen cabinet", ""], ["Solid teak main door", ""]] },
       { unit: "D1", name: "Demo Buyer Sharmin Akter", phone: "01744444444", down: 3000000, monthsAgo: 0, items: [["Standard tiles", ""]] },
     ];
