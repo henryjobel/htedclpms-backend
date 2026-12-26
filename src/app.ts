@@ -26,6 +26,7 @@ import sitesRoutes from "./routes/sites.routes";
 import ganttRoutes from "./routes/gantt.routes";
 import designRoutes from "./routes/design.routes";
 import directoriesRoutes from "./routes/directories.routes";
+import developerAgreementRoutes from "./routes/developer-agreement.routes";
 import { errorHandler, notFound } from "./middleware/error-handler";
 import { getApiCatalog, renderApiDocsHtml } from "./lib/api-docs";
 import { prisma } from "./lib/prisma";
@@ -147,6 +148,7 @@ app.use("/api/sites", sitesRoutes);
 app.use("/api/gantt", ganttRoutes);
 app.use("/api/design", designRoutes);
 app.use("/api/directories", directoriesRoutes);
+app.use("/api/developer-agreements", developerAgreementRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

@@ -98,6 +98,7 @@ model Project {
   ganttTasks         GanttTask[]
   designRecords      ProjectDesignRecord[]
   projectParties     ProjectParty[]
+  developerAgreements DeveloperAgreement[]
 }
 
 enum ProjectStatus {
@@ -1152,4 +1153,25 @@ model MaterialChoice {
   note          String?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+}
+
+// Developer Agreement — Project-wise Land Owner Info (Henry, 2026-12-26)
+model DeveloperAgreement {
+  id              String   @id @default(cuid()) @map("_id")
+  project         Project? @relation(fields: [projectId], references: [id])
+  projectId       String?
+  projectName     String
+  projectType     String   @default("RESIDENTIAL") // RESIDENTIAL | COMMERCIAL | PLOT
+  landOwnerName   String?
+  landOwnerPhone  String?
+  address         String?
+  numberOfFlats   Int      @default(0)
+  numberOfFloors  Int      @default(0)
+  sizeSft         Float    @default(0)
+  pricePerFlat    Float    @default(0)
+  pricePerSft     Float    @default(0)
+  totalPrice      Float    @default(0)
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 }
