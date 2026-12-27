@@ -8,6 +8,7 @@ import {
   scheduleRemaining, parseMaterialChoiceInput, enrichMaterialChoice,
   normalizeMaterialStatus, MAX_INSTALLMENTS,
 } from "../lib/real-estate-validation";
+import { changeReceipts, paymentDate } from "../lib/installment-receipts";
 import { summarizeUnit } from "../lib/unit-summary";
 import { KHADEZA_A4, khadezaA4Due, khadezaA4Schedule } from "../lib/khadeza-a4-seed";
 
@@ -306,13 +307,24 @@ async function resolveCustomerPhone(tx: any, opts: { customerPhone?: unknown; bo
 async function findPlanForSale(tx: any, sale: { id: string; unitId: string }) {
   const include = { schedule: { orderBy: { dueDate: "asc" } } };
   return (await tx.installment.findFirst({ where: { saleId: sale.id }, include, orderBy: { createdAt: "desc" } }))
-    || tx.installment.findFirst({ where: { unitId: sale.unitId }, include, orderBy: { createdAt: "desc" } });
+    || tx.installment.findFirst({
+      where: { unitId: sale.unitId, OR: [{ saleId: null }, { saleId: { isSet: false } }] },
+      include, orderBy: { createdAt: "desc" },
+    });
 }
 
-async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number) {
+async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number, received = new Date(), scheduleId?: string) {
   if (!delta) return;
   const plan = await findPlanForSale(tx, sale);
+  if (!plan && scheduleId) throw httpError(409, "Installment plan not found");
   if (!plan) return;
+  if (scheduleId) {
+    const selected = plan.schedule.find((row: { id: string }) => row.id === scheduleId);
+    if (!selected || delta > selected.amount - selected.paidAmount) {
+      throw httpError(409, "Installment changed. Refresh and check the remaining amount.");
+    }
+    plan.schedule = [selected];
+  }
   let left = Math.abs(delta);
   const rows = delta > 0 ? plan.schedule : [...plan.schedule].reverse();
   for (const row of rows) {
@@ -323,13 +335,13 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
       const take = Math.min(remaining, left); left -= take;
       const newPaid = row.paidAmount + take;
       await tx.installmentSchedule.update({ where: { id: row.id },
-        data: { paidAmount: newPaid, paidDate: new Date(), status: newPaid >= row.amount ? "paid" : "partial" } });
+        data: { paidAmount: newPaid, ...changeReceipts(row, take, received), status: newPaid >= row.amount ? "paid" : "partial" } });
     } else {
       if (row.paidAmount <= 0) continue;
       const take = Math.min(row.paidAmount, left); left -= take;
       const newPaid = row.paidAmount - take;
       await tx.installmentSchedule.update({ where: { id: row.id },
-        data: { paidAmount: newPaid, paidDate: newPaid > 0 ? row.paidDate : null, status: newPaid >= row.amount ? "paid" : newPaid > 0 ? "partial" : "unpaid" } });
+        data: { paidAmount: newPaid, ...changeReceipts(row, -take, received), status: newPaid >= row.amount ? "paid" : newPaid > 0 ? "partial" : "unpaid" } });
     }
   }
   const applied = Math.abs(delta) - left;
@@ -911,6 +923,34 @@ router.put("/sales/:id", authenticate, async (req: Request, res: Response) => {
     if (!existing) return res.status(404).json({ error: "Sale not found" });
     if (existing.status === "CANCELLED")
       return res.status(400).json({ error: "A cancelled sale cannot be edited" });
+    // A buyer correction must never write an old payment balance back to the sale.
+    if (req.body?.customerName !== undefined &&
+        Object.keys(req.body).every(key => ["customerName", "customerPhone", "customerAddress"].includes(key))) {
+      const customerName = reqString(req.body.customerName, "customerName", 200);
+      const contact = {
+        customerName,
+        customerPhone: req.body.customerPhone === undefined ? undefined : reqString(req.body.customerPhone, "customerPhone", 50),
+        customerAddress: req.body.customerAddress === undefined ? undefined : reqString(req.body.customerAddress, "customerAddress", 500),
+      };
+      const updated = await prisma.$transaction(async (tx) => {
+        const current = await tx.propertySale.findUnique({ where: { id: existing.id } });
+        if (!current || current.status === "CANCELLED" || current.updatedAt.getTime() !== existing.updatedAt.getTime()) {
+          throw httpError(409, "Sale changed. Reopen the flat and check the buyer.");
+        }
+        const sale = await tx.propertySale.update({ where: { id: current.id }, data: contact });
+        const plan = await findPlanForSale(tx, sale);
+        if (plan) await tx.installment.update({ where: { id: plan.id }, data: { client: customerName, clientPhone: contact.customerPhone } });
+        await tx.materialChoice.updateMany({ where: { saleId: sale.id }, data: { customerName } });
+        if (sale.bookingId) {
+          await tx.propertyBooking.updateMany({
+            where: { id: sale.bookingId, customerName: current.customerName },
+            data: contact,
+          });
+        }
+        return sale;
+      });
+      return res.json({ success: true, data: updated });
+    }
     const input = parseSaleInput(req.body, existing);
     const { data, saleAmount, downPayment, paidAmount } = input;
     const sale = await prisma.$transaction(async (tx: any) => {
@@ -1065,6 +1105,9 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
       const sale = await tx.propertySale.findUnique({ where: { id: req.params.id as string } });
       if (!sale) throw httpError(404, "Sale not found");
       if (sale.status === "CANCELLED") throw httpError(400, "Cannot collect against a cancelled sale");
+      if (b.expectedPaidAmount !== undefined && b.expectedPaidAmount !== sale.paidAmount) {
+        throw httpError(409, "Payment balance changed. Reopen the flat to check the latest payments.");
+      }
       const due = sale.saleAmount - sale.paidAmount;
       if (amount > due) throw httpError(400, `Collection exceeds due amount (${due})`);
       const paidAmount = sale.paidAmount + amount;
@@ -1072,7 +1115,8 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
         where: { id: sale.id },
         data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
       });
-      await allocateToSchedule(tx, upd, amount);
+      const scheduleId = b.scheduleId == null ? undefined : reqString(b.scheduleId, "scheduleId", 100);
+      await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId);
       return upd;
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });
@@ -1222,7 +1266,7 @@ router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Re
       return { ...u, status: sum.effectiveStatus, effectiveStatus: sum.effectiveStatus, storedStatus: sum.storedStatus,
         listPrice: sum.listPrice, salePrice: sum.salePrice, sale, booking,
         buyer: sale ? { name: sale.customerName, phone: sale.customerPhone, address: sale.customerAddress, nid: sale.customerNid }
-          : booking ? { name: booking.customerName, phone: booking.customerPhone } : null,
+          : booking ? { name: booking.customerName, phone: booking.customerPhone, address: booking.customerAddress } : null,
         payment: sale ? { total: sale.saleAmount, listPrice: sum.listPrice, salePrice: sum.salePrice, downPayment: sale.downPayment, paid: sale.paidAmount, due: sale.saleAmount - sale.paidAmount,
           nextKisti: next, kistiBaki: rows.filter((r: any) => r.remaining > 0).length,
           overdueAmount: rows.filter((r: any) => r.overdue).reduce((a: number, r: any) => a + r.remaining, 0) } : null,

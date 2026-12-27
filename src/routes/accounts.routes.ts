@@ -1,3 +1,4 @@
+import { changeReceipts, paymentDate, receiptsFor } from "../lib/installment-receipts";
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
@@ -161,11 +162,11 @@ function buildCashFlowSeries(
 ) {
   const monthMap: Record<string, { inflow: number; outflow: number }> = {};
 
-  schedules.forEach((schedule) => {
+  schedules.flatMap(receiptsFor).forEach((schedule) => {
     if (!schedule.paidDate) return;
     const key = formatMonthKey(new Date(schedule.paidDate));
     if (!monthMap[key]) monthMap[key] = { inflow: 0, outflow: 0 };
-    monthMap[key].inflow += schedule.paidAmount;
+    monthMap[key].inflow += schedule.amount;
   });
 
   bills.forEach((bill) => {
@@ -724,7 +725,7 @@ router.post("/installments/:id/pay", authenticate, async (req: Request, res: Res
     const scheduleId = reqString(b.scheduleId, "scheduleId", 100);
     // NaN used to slip past `paymentAmount <= 0` and corrupt paid totals.
     const paymentAmount = finiteNumber(b.amount, "amount", { min: 0, exclusiveMin: true });
-    const paidDate = b.paidDate ? validDate(b.paidDate, "paidDate") : new Date();
+    const paidDate = paymentDate(b.paidDate);
     const installmentId = req.params.id as string;
 
     const result = await prisma.$transaction(async (tx: any) => {
@@ -757,7 +758,7 @@ router.post("/installments/:id/pay", authenticate, async (req: Request, res: Res
         where: { id: scheduleId },
         data: {
           paidAmount: newPaidAmount,
-          paidDate,
+          ...changeReceipts(schedule, paymentAmount, paidDate),
           status: newPaidAmount >= schedule.amount ? "paid" : "partial",
         },
       });

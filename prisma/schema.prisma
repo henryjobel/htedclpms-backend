@@ -348,6 +348,7 @@ model PropertyBooking {
   bookingNo     String               @unique
   customerName  String
   customerPhone String?
+  customerAddress String?
   customerEmail String?
   bookingDate   DateTime             @default(now())
   bookingAmount Float                @default(0)
@@ -715,6 +716,12 @@ enum InstallmentStatus {
   COMPLETED
 }
 
+type InstallmentReceipt {
+  amount   Float
+  paidDate DateTime?
+  legacy   Boolean @default(false)
+}
+
 model InstallmentSchedule {
   id            String      @id @default(cuid()) @map("_id")
   installment   Installment @relation(fields: [installmentId], references: [id])
@@ -724,6 +731,7 @@ model InstallmentSchedule {
   label         String?
   paidAmount    Float       @default(0)
   paidDate      DateTime?
+  receipts      InstallmentReceipt[]
   status        String      @default("unpaid")
   createdAt     DateTime    @default(now())
 }
