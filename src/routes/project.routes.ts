@@ -151,6 +151,9 @@ router.get("/", authenticate, async (req: Request, res: Response) => {
         where,
         skip,
         take: parseInt(limit as string),
+        ...(req.query.unitCount === "true" && {
+          include: { _count: { select: { propertyUnits: true } } },
+        }),
         orderBy: { createdAt: "desc" },
       }),
       prisma.project.count({ where }),

@@ -1,4 +1,4 @@
-﻿import { httpError, validDate } from "./real-estate-validation";
+import { httpError, validDate } from "./real-estate-validation";
 
 interface Receipt {
   paidDate: Date | null;
@@ -41,4 +41,42 @@ export function changeReceipts(row: ScheduleBalance, delta: number, date: Date) 
   const paidDate = receipts.reduce<Date | null>((latest, entry) =>
     entry.paidDate && (!latest || entry.paidDate > latest) ? entry.paidDate : latest, null);
   return { receipts: { set: receipts }, paidDate };
+}
+
+export interface CarryRequest {
+  targetId: string;
+  balance: number;
+  targetRemaining: number;
+}
+
+interface ScheduledAmount {
+  id: string;
+  dueDate: Date;
+  amount: number;
+  paidAmount: number;
+  carriedIn?: number;
+  carriedOut?: number;
+}
+
+export function planCarryForward(rows: ScheduledAmount[], sourceId: string, payment: number, request: CarryRequest) {
+  const source = rows.find(row => row.id === sourceId);
+  const target = source && rows.find(row =>
+    row.dueDate > source.dueDate && row.amount > row.paidAmount);
+  const cents = (amount: number) => Math.round(amount * 100);
+  if (!source || !target || target.id !== request.targetId || source.carriedOut ||
+      cents(target.amount - target.paidAmount) !== cents(request.targetRemaining)) {
+    throw httpError(409, "Schedule changed. Reopen the flat and review the next installment.");
+  }
+  const remaining = cents(source.amount) - cents(source.paidAmount + payment);
+  if (remaining <= 0 || remaining !== cents(request.balance)) {
+    throw httpError(409, "Review the unpaid balance before carrying it forward.");
+  }
+  return {
+    source: { amount: source.paidAmount + payment, carriedOut: remaining / 100, carriedToDate: target.dueDate },
+    targetId: target.id,
+    target: {
+      amount: (cents(target.amount) + remaining) / 100,
+      carriedIn: (cents(target.carriedIn ?? 0) + remaining) / 100,
+    },
+  };
 }

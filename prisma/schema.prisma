@@ -732,6 +732,9 @@ model InstallmentSchedule {
   paidAmount    Float       @default(0)
   paidDate      DateTime?
   receipts      InstallmentReceipt[]
+  carriedIn     Float @default(0)
+  carriedOut    Float @default(0)
+  carriedToDate DateTime?
   status        String      @default("unpaid")
   createdAt     DateTime    @default(now())
 }

@@ -8,7 +8,7 @@ import {
   scheduleRemaining, parseMaterialChoiceInput, enrichMaterialChoice,
   normalizeMaterialStatus, MAX_INSTALLMENTS,
 } from "../lib/real-estate-validation";
-import { changeReceipts, paymentDate } from "../lib/installment-receipts";
+import { changeReceipts, paymentDate, planCarryForward, type CarryRequest } from "../lib/installment-receipts";
 import { summarizeUnit } from "../lib/unit-summary";
 import { KHADEZA_A4, khadezaA4Due, khadezaA4Schedule } from "../lib/khadeza-a4-seed";
 
@@ -313,11 +313,15 @@ async function findPlanForSale(tx: any, sale: { id: string; unitId: string }) {
     });
 }
 
-async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number, received = new Date(), scheduleId?: string) {
+async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number, received = new Date(), scheduleId?: string, carryForward?: CarryRequest) {
   if (!delta) return;
   const plan = await findPlanForSale(tx, sale);
+  if (carryForward && !scheduleId) throw httpError(400, "Select an installment to carry forward");
   if (!plan && scheduleId) throw httpError(409, "Installment plan not found");
   if (!plan) return;
+  const transfer = carryForward && scheduleId
+    ? planCarryForward(plan.schedule, scheduleId, delta, carryForward)
+    : null;
   if (scheduleId) {
     const selected = plan.schedule.find((row: { id: string }) => row.id === scheduleId);
     if (!selected || delta > selected.amount - selected.paidAmount) {
@@ -335,7 +339,11 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
       const take = Math.min(remaining, left); left -= take;
       const newPaid = row.paidAmount + take;
       await tx.installmentSchedule.update({ where: { id: row.id },
-        data: { paidAmount: newPaid, ...changeReceipts(row, take, received), status: newPaid >= row.amount ? "paid" : "partial" } });
+        data: { ...transfer?.source, paidAmount: newPaid, ...changeReceipts(row, take, received),
+          status: transfer || newPaid >= row.amount ? "paid" : "partial" } });
+      if (transfer) {
+        await tx.installmentSchedule.update({ where: { id: transfer.targetId }, data: transfer.target });
+      }
     } else {
       if (row.paidAmount <= 0) continue;
       const take = Math.min(row.paidAmount, left); left -= take;
@@ -1116,7 +1124,7 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
         data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
       });
       const scheduleId = b.scheduleId == null ? undefined : reqString(b.scheduleId, "scheduleId", 100);
-      await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId);
+      await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId, b.carryForward);
       return upd;
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });
