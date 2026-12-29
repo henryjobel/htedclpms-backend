@@ -5,6 +5,32 @@ const prisma_1 = require("../lib/prisma");
 const auth_1 = require("../middleware/auth");
 const phase_subcategories_1 = require("../lib/phase-subcategories");
 const router = (0, express_1.Router)();
+function validateProjectPayload(body, requireCoreFields = false) {
+    const requiredFields = ["name", "location", "manager", "startDate", "endDate"];
+    if (requireCoreFields) {
+        const missing = requiredFields.find((field) => !String(body[field] ?? "").trim());
+        if (missing)
+            return `${missing} is required`;
+    }
+    if (body.budget !== undefined) {
+        const budget = Number(body.budget);
+        if (!Number.isFinite(budget) || budget < 0)
+            return "Budget cannot be negative";
+    }
+    if (body.totalUnits !== undefined) {
+        const totalUnits = Number(body.totalUnits);
+        if (!Number.isInteger(totalUnits) || totalUnits < 0)
+            return "Total units must be a non-negative whole number";
+    }
+    const startDate = body.startDate !== undefined ? new Date(String(body.startDate)) : undefined;
+    const endDate = body.endDate !== undefined ? new Date(String(body.endDate)) : undefined;
+    if ((startDate && Number.isNaN(startDate.getTime())) || (endDate && Number.isNaN(endDate.getTime()))) {
+        return "Project dates must be valid dates";
+    }
+    if (startDate && endDate && endDate < startDate)
+        return "End date cannot be before start date";
+    return null;
+}
 // GET /api/projects/meta/phases-subcategories
 router.get("/meta/phases-subcategories", (_req, res) => {
     res.json({
@@ -44,6 +70,70 @@ function normalizeQuotationItems(items = []) {
         return { ...item, quantity, unitRate, totalAmount: quantity * unitRate };
     });
 }
+function validateBOQ(body) {
+    const quantity = Number(body.quantity ?? 0);
+    const unitRate = Number(body.unitRate ?? 0);
+    const materialCost = Number(body.materialCost ?? 0);
+    const laborCost = Number(body.laborCost ?? 0);
+    if (!body.description || String(body.description).trim() === "")
+        return "description is required";
+    if (!body.unit || String(body.unit).trim() === "")
+        return "unit is required";
+    if (![quantity, unitRate, materialCost, laborCost].every((value) => Number.isFinite(value) && value >= 0))
+        return "BOQ amounts must be non-negative numbers";
+    return null;
+}
+function validateProgress(body) {
+    const percentage = Number(body.percentage);
+    if (!body.phase || String(body.phase).trim() === "")
+        return "phase is required";
+    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100)
+        return "percentage must be between 0 and 100";
+    if (body.logDate && Number.isNaN(new Date(String(body.logDate)).getTime()))
+        return "logDate must be valid";
+    return null;
+}
+function validateTask(body) {
+    const progress = Number(body.progress ?? 0);
+    if (!body.title || String(body.title).trim() === "")
+        return "title is required";
+    if (!body.userId)
+        return "userId is required";
+    if (!body.dueDate || Number.isNaN(new Date(String(body.dueDate)).getTime()))
+        return "valid dueDate is required";
+    if (!Number.isInteger(progress) || progress < 0 || progress > 100)
+        return "progress must be between 0 and 100";
+    return null;
+}
+function validateQuotation(body) {
+    const amount = Number(body.amount ?? 0);
+    if (!Number.isFinite(amount) || amount < 0)
+        return "amount must be a non-negative number";
+    if (body.items !== undefined && (!Array.isArray(body.items) || body.items.some((item) => {
+        const row = item;
+        return !row.description || Number(row.quantity) <= 0 || Number(row.unitRate) < 0;
+    })))
+        return "quotation items must have valid description, quantity and unit rate";
+    if (body.validUntil && Number.isNaN(new Date(String(body.validUntil)).getTime()))
+        return "validUntil must be valid";
+    return null;
+}
+function validateWorkOrder(body) {
+    const amount = Number(body.amount ?? 0);
+    if (!body.title || String(body.title).trim() === "")
+        return "title is required";
+    if (!body.type || String(body.type).trim() === "")
+        return "type is required";
+    if (!Number.isFinite(amount) || amount < 0)
+        return "amount must be a non-negative number";
+    const startDate = body.startDate ? new Date(String(body.startDate)) : undefined;
+    const endDate = body.endDate ? new Date(String(body.endDate)) : undefined;
+    if ((startDate && Number.isNaN(startDate.getTime())) || (endDate && Number.isNaN(endDate.getTime())))
+        return "work order dates must be valid";
+    if (startDate && endDate && endDate < startDate)
+        return "endDate cannot be before startDate";
+    return null;
+}
 // GET /api/projects
 router.get("/", auth_1.authenticate, async (req, res) => {
     try {
@@ -56,6 +146,9 @@ router.get("/", auth_1.authenticate, async (req, res) => {
                 where,
                 skip,
                 take: parseInt(limit),
+                ...(req.query.unitCount === "true" && {
+                    include: { _count: { select: { propertyUnits: true } } },
+                }),
                 orderBy: { createdAt: "desc" },
             }),
             prisma_1.prisma.project.count({ where }),
@@ -125,6 +218,9 @@ router.get("/:id", auth_1.authenticate, async (req, res) => {
 // POST /api/projects
 router.post("/", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateProjectPayload(req.body, true);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const project = await prisma_1.prisma.project.create({ data: req.body });
         res.status(201).json({ success: true, data: project });
     }
@@ -135,6 +231,9 @@ router.post("/", auth_1.authenticate, async (req, res) => {
 // PUT /api/projects/:id
 router.put("/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateProjectPayload(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const projectId = req.params.id;
         const project = await prisma_1.prisma.project.update({ where: { id: projectId }, data: req.body });
         res.json({ success: true, data: project });
@@ -147,40 +246,32 @@ router.put("/:id", auth_1.authenticate, async (req, res) => {
 router.delete("/:id", auth_1.authenticate, async (req, res) => {
     try {
         const projectId = req.params.id;
+        const existing = await prisma_1.prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+        if (!existing)
+            return res.status(404).json({ error: "Project not found" });
+        // Cascade is ~35 deleteMany calls; Prisma's default interactive-transaction
+        // timeout is 5s, which this exceeded on remote MongoDB. Give it room and
+        // use relation filters instead of pre-fetching ID lists (fewer round-trips).
         await prisma_1.prisma.$transaction(async (tx) => {
-            const [vouchers, purchaseOrders, grns, assets, installments, quotations] = await Promise.all([
-                tx.voucher.findMany({ where: { projectId }, select: { id: true } }),
-                tx.purchaseOrder.findMany({ where: { projectId }, select: { id: true } }),
-                tx.gRN.findMany({ where: { po: { projectId } }, select: { id: true } }),
-                tx.assetItem.findMany({ where: { projectId }, select: { id: true } }),
-                tx.installment.findMany({ where: { projectId }, select: { id: true } }),
-                tx.quotation.findMany({ where: { projectId }, select: { id: true } }),
-            ]);
-            const voucherIds = vouchers.map((item) => item.id);
-            const purchaseOrderIds = purchaseOrders.map((item) => item.id);
-            const grnIds = grns.map((item) => item.id);
-            const assetIds = assets.map((item) => item.id);
-            const installmentIds = installments.map((item) => item.id);
-            const quotationIds = quotations.map((item) => item.id);
             await tx.ledgerEntry.deleteMany({
-                where: { OR: [{ projectId }, { voucherId: { in: voucherIds } }] },
+                where: { OR: [{ projectId }, { voucher: { projectId } }] },
             });
-            await tx.voucher.deleteMany({ where: { id: { in: voucherIds } } });
-            await tx.installmentSchedule.deleteMany({ where: { installmentId: { in: installmentIds } } });
+            await tx.voucher.deleteMany({ where: { projectId } });
+            await tx.installmentSchedule.deleteMany({ where: { installment: { projectId } } });
             await tx.installment.deleteMany({ where: { projectId } });
             await tx.requisitionItem.deleteMany({ where: { requisition: { projectId } } });
             await tx.materialRequisition.deleteMany({ where: { projectId } });
-            await tx.gRNItem.deleteMany({ where: { grnId: { in: grnIds } } });
-            await tx.gRN.deleteMany({ where: { id: { in: grnIds } } });
-            await tx.bill.deleteMany({ where: { OR: [{ projectId }, { poId: { in: purchaseOrderIds } }] } });
-            await tx.purchaseOrderItem.deleteMany({ where: { poId: { in: purchaseOrderIds } } });
+            await tx.gRNItem.deleteMany({ where: { grn: { po: { projectId } } } });
+            await tx.gRN.deleteMany({ where: { po: { projectId } } });
+            await tx.bill.deleteMany({ where: { OR: [{ projectId }, { po: { projectId } }] } });
+            await tx.purchaseOrderItem.deleteMany({ where: { po: { projectId } } });
             await tx.purchaseOrder.deleteMany({ where: { projectId } });
             await tx.rFQ.deleteMany({ where: { projectId } });
             await tx.billingRecord.deleteMany({ where: { projectId } });
             await tx.workOrder.deleteMany({ where: { projectId } });
-            await tx.quotationItem.deleteMany({ where: { quotationId: { in: quotationIds } } });
+            await tx.quotationItem.deleteMany({ where: { quotation: { projectId } } });
             await tx.quotation.deleteMany({ where: { projectId } });
-            await tx.assetMaintenanceLog.deleteMany({ where: { assetId: { in: assetIds } } });
+            await tx.assetMaintenanceLog.deleteMany({ where: { asset: { projectId } } });
             await tx.assetItem.deleteMany({ where: { projectId } });
             await tx.propertySale.deleteMany({ where: { projectId } });
             await tx.propertyBooking.deleteMany({ where: { projectId } });
@@ -201,11 +292,12 @@ router.delete("/:id", auth_1.authenticate, async (req, res) => {
             await tx.projectSite.deleteMany({ where: { projectId } });
             await tx.projectDesignRecord.deleteMany({ where: { projectId } });
             await tx.project.delete({ where: { id: projectId } });
-        });
+        }, { maxWait: 15000, timeout: 60000 });
         res.json({ success: true, message: "Project deleted" });
     }
     catch (err) {
-        res.status(400).json({ error: err.message });
+        console.error("Project delete failed", err);
+        res.status(400).json({ error: `Could not delete project: ${err.message}` });
     }
 });
 // GET /api/projects/:id/boq
@@ -222,6 +314,9 @@ router.get("/:id/boq", auth_1.authenticate, async (req, res) => {
 // POST /api/projects/:id/boq
 router.post("/:id/boq", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateBOQ(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const projectId = req.params.id;
         const item = await prisma_1.prisma.bOQItem.create({
             data: { ...normalizeBOQData(req.body), projectId },
@@ -263,6 +358,9 @@ router.get("/:id/progress", auth_1.authenticate, async (req, res) => {
 // POST /api/projects/:id/progress
 router.post("/:id/progress", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateProgress(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const projectId = req.params.id;
         const log = await prisma_1.prisma.progressLog.create({ data: { ...req.body, projectId } });
         res.status(201).json({ success: true, data: log });
@@ -274,6 +372,9 @@ router.post("/:id/progress", auth_1.authenticate, async (req, res) => {
 // PUT /api/projects/boq/:itemId
 router.put("/boq/:itemId", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateBOQ(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const itemId = req.params.itemId;
         const existing = await prisma_1.prisma.bOQItem.findUnique({ where: { id: itemId } });
         if (!existing)
@@ -310,6 +411,9 @@ router.delete("/boq/:itemId", auth_1.authenticate, async (req, res) => {
 // POST /api/projects/:id/tasks
 router.post("/:id/tasks", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateTask(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const projectId = req.params.id;
         const task = await prisma_1.prisma.task.create({ data: { ...req.body, projectId } });
         res.status(201).json({ success: true, data: task });
@@ -321,6 +425,9 @@ router.post("/:id/tasks", auth_1.authenticate, async (req, res) => {
 // PATCH /api/projects/:id/tasks/:taskId
 router.patch("/:id/tasks/:taskId", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateTask(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const taskId = req.params.taskId;
         const task = await prisma_1.prisma.task.update({ where: { id: taskId }, data: req.body });
         res.json({ success: true, data: task });
@@ -381,6 +488,9 @@ router.get("/quotations/all", auth_1.authenticate, async (_req, res) => {
 // POST /api/projects/quotations
 router.post("/quotations", auth_1.authenticate, async (_req, res) => {
     try {
+        const validationError = validateQuotation(_req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const quotationNo = `QT-${Date.now()}`;
         const { items, ...rest } = _req.body;
         const quotation = await prisma_1.prisma.quotation.create({
@@ -412,6 +522,9 @@ router.get("/work-orders/all", auth_1.authenticate, async (_req, res) => {
 // POST /api/projects/work-orders
 router.post("/work-orders", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateWorkOrder(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const workOrderNo = `WO-${Date.now()}`;
         const workOrder = await prisma_1.prisma.workOrder.create({
             data: {
@@ -431,6 +544,9 @@ router.post("/work-orders", auth_1.authenticate, async (req, res) => {
 // PUT /api/projects/work-orders/:id
 router.put("/work-orders/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateWorkOrder(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const workOrder = await prisma_1.prisma.workOrder.update({
             where: { id: req.params.id },
             data: {

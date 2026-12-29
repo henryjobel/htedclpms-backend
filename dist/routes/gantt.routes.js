@@ -7,6 +7,23 @@ const router = (0, express_1.Router)();
 function toOptionalString(value) {
     return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
+function validateGanttTask(body) {
+    const progress = Number(body.progress ?? 0);
+    const sortOrder = Number(body.sortOrder ?? 0);
+    const startDate = new Date(String(body.startDate || ""));
+    const endDate = new Date(String(body.endDate || ""));
+    if (!body.taskName || String(body.taskName).trim() === "")
+        return "taskName is required";
+    if (!Number.isFinite(progress) || progress < 0 || progress > 100)
+        return "progress must be between 0 and 100";
+    if (!Number.isInteger(sortOrder) || sortOrder < 0)
+        return "sortOrder must be a non-negative integer";
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()))
+        return "valid startDate and endDate are required";
+    if (endDate < startDate)
+        return "endDate cannot be before startDate";
+    return null;
+}
 function normalizeGanttData(body) {
     const { projectId, taskName, phase, startDate, endDate, progress, assignee, color, dependencies, sortOrder } = body;
     const now = new Date();
@@ -40,6 +57,9 @@ router.get("/", auth_1.authenticate, async (req, res) => {
 });
 router.post("/", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateGanttTask(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const task = await prisma_1.prisma.ganttTask.create({ data: normalizeGanttData(req.body) });
         res.status(201).json({ success: true, data: task });
     }
@@ -49,6 +69,9 @@ router.post("/", auth_1.authenticate, async (req, res) => {
 });
 router.put("/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateGanttTask(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const task = await prisma_1.prisma.ganttTask.update({
             where: { id: req.params.id },
             data: normalizeGanttData(req.body),

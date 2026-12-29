@@ -4,6 +4,17 @@ const express_1 = require("express");
 const prisma_1 = require("../lib/prisma");
 const auth_1 = require("../middleware/auth");
 const router = (0, express_1.Router)();
+function validateInvestment(body) {
+    const amount = Number(body.amount ?? 0);
+    const percentage = Number(body.percentage ?? 0);
+    if (!body.investorId || !body.projectId)
+        return "investorId and projectId are required";
+    if (!Number.isFinite(amount) || amount < 0)
+        return "amount must be a non-negative number";
+    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100)
+        return "percentage must be between 0 and 100";
+    return null;
+}
 // ── Investors ────────────────────────────────────────────────────────
 router.get("/investors", auth_1.authenticate, async (_req, res) => {
     try {
@@ -67,6 +78,9 @@ router.get("/investments", auth_1.authenticate, async (_req, res) => {
 });
 router.post("/investments", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateInvestment(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const investment = await prisma_1.prisma.projectInvestment.create({ data: req.body });
         res.status(201).json({ success: true, data: investment });
     }
@@ -76,6 +90,9 @@ router.post("/investments", auth_1.authenticate, async (req, res) => {
 });
 router.put("/investments/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateInvestment(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const investment = await prisma_1.prisma.projectInvestment.update({ where: { id: req.params.id }, data: req.body });
         res.json({ success: true, data: investment });
     }

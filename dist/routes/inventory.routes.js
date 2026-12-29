@@ -3,7 +3,35 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const prisma_1 = require("../lib/prisma");
 const auth_1 = require("../middleware/auth");
+const mailer_1 = require("../lib/mailer");
 const router = (0, express_1.Router)();
+function validateProduct(body) {
+    const stock = Number(body.stock ?? 0);
+    const minStock = Number(body.minStock ?? 0);
+    const purchasePrice = Number(body.purchasePrice ?? 0);
+    if (!body.name || String(body.name).trim() === "")
+        return "name is required";
+    if (!body.category || String(body.category).trim() === "")
+        return "category is required";
+    if (!body.unit || String(body.unit).trim() === "")
+        return "unit is required";
+    if (![stock, minStock, purchasePrice].every((value) => Number.isFinite(value) && value >= 0))
+        return "stock values must be non-negative numbers";
+    return null;
+}
+function validateRFQ(body) {
+    const quotedAmount = body.quotedAmount === undefined || body.quotedAmount === "" ? undefined : Number(body.quotedAmount);
+    const deliveryDays = body.deliveryDays === undefined || body.deliveryDays === "" ? undefined : Number(body.deliveryDays);
+    if (!body.supplierId)
+        return "supplierId is required";
+    if (quotedAmount !== undefined && (!Number.isFinite(quotedAmount) || quotedAmount < 0))
+        return "quotedAmount must be non-negative";
+    if (deliveryDays !== undefined && (!Number.isInteger(deliveryDays) || deliveryDays < 0))
+        return "deliveryDays must be a non-negative whole number";
+    if (body.deadline && Number.isNaN(new Date(String(body.deadline)).getTime()))
+        return "deadline must be valid";
+    return null;
+}
 async function getEligibleApprovalRoles(module, amount) {
     const layers = await prisma_1.prisma.approvalLayer.findMany({
         where: { module, isActive: true },
@@ -29,7 +57,7 @@ router.get("/products", auth_1.authenticate, async (req, res) => {
             where.category = category;
         const products = await prisma_1.prisma.product.findMany({
             where,
-            include: { supplier: { select: { name: true } } },
+            include: { supplier: { select: { name: true, email: true } } },
             orderBy: { name: "asc" },
         });
         const data = lowStock === "true"
@@ -44,6 +72,9 @@ router.get("/products", auth_1.authenticate, async (req, res) => {
 // POST /api/inventory/products
 router.post("/products", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateProduct(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const product = await prisma_1.prisma.product.create({ data: req.body });
         res.status(201).json({ success: true, data: product });
     }
@@ -54,6 +85,9 @@ router.post("/products", auth_1.authenticate, async (req, res) => {
 // PUT /api/inventory/products/:id
 router.put("/products/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateProduct(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const productId = req.params.id;
         const product = await prisma_1.prisma.product.update({ where: { id: productId }, data: req.body });
         res.json({ success: true, data: product });
@@ -68,7 +102,9 @@ router.post("/products/:id/adjustment", auth_1.authenticate, async (req, res) =>
         const { type, quantity, reason, adjustedBy } = req.body;
         const productId = req.params.id;
         const adjustmentQty = Number(quantity || 0);
-        if (adjustmentQty <= 0)
+        if (!['add', 'subtract'].includes(String(type)))
+            return res.status(400).json({ error: "Adjustment type must be add or subtract" });
+        if (!Number.isFinite(adjustmentQty) || adjustmentQty <= 0)
             return res.status(400).json({ error: "Quantity must be greater than zero" });
         const product = await prisma_1.prisma.product.findUnique({ where: { id: productId } });
         if (!product)
@@ -84,6 +120,39 @@ router.post("/products/:id/adjustment", auth_1.authenticate, async (req, res) =>
     }
     catch {
         res.status(500).json({ error: "Server error" });
+    }
+});
+// POST /api/inventory/products/:id/order-email
+router.post("/products/:id/order-email", auth_1.authenticate, async (req, res) => {
+    try {
+        const productId = req.params.id;
+        const type = String(req.body?.type || "").trim();
+        const to = String(req.body?.to || "").trim();
+        const subject = String(req.body?.subject || "").trim();
+        const message = String(req.body?.message || "").trim();
+        if (!["order", "cancel"].includes(type))
+            return res.status(400).json({ error: "type must be order or cancel" });
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to))
+            return res.status(400).json({ error: "A valid supplier email is required" });
+        if (!subject || subject.length > 200)
+            return res.status(400).json({ error: "Subject is required and must be 200 characters or less" });
+        if (!message || message.length > 10000)
+            return res.status(400).json({ error: "Message is required and must be 10000 characters or less" });
+        const product = await prisma_1.prisma.product.findFirst({ where: { id: productId, isActive: true } });
+        if (!product)
+            return res.status(404).json({ error: "Product not found" });
+        const info = await (0, mailer_1.sendEmail)({ to, subject, text: message, replyTo: req.user?.email });
+        res.json({
+            success: true,
+            message: type === "cancel" ? "Cancel order email sent" : "Order email sent",
+            data: { productId: product.id, type, to, messageId: info.messageId },
+        });
+    }
+    catch (err) {
+        if (err instanceof mailer_1.SmtpNotConfiguredError)
+            return res.status(503).json({ error: err.message });
+        console.error("Inventory order email failed", err);
+        res.status(502).json({ error: "Email could not be sent. Please check SMTP settings and try again." });
     }
 });
 // DELETE /api/inventory/products/:id
@@ -144,11 +213,22 @@ router.get("/requisitions", auth_1.authenticate, async (req, res) => {
 router.post("/requisitions", auth_1.authenticate, async (req, res) => {
     try {
         const { projectId, requestedBy, requiredDate, priority, remarks, items } = req.body;
+        if (!projectId || !String(requestedBy ?? "").trim() || !requiredDate || !Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ error: "Project, requester, required date and at least one item are required" });
+        }
+        const parsedDate = new Date(requiredDate);
+        if (Number.isNaN(parsedDate.getTime())) {
+            return res.status(400).json({ error: "Required date must be a valid date" });
+        }
+        const invalidItem = items.find((item) => (!item.productId || !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0 || !String(item.unit ?? "").trim()));
+        if (invalidItem) {
+            return res.status(400).json({ error: "Each requisition item needs a product, unit and quantity greater than zero" });
+        }
         const requisition = await prisma_1.prisma.materialRequisition.create({
             data: {
                 projectId,
                 requestedBy,
-                requiredDate: new Date(requiredDate),
+                requiredDate: parsedDate,
                 priority,
                 remarks,
                 items: { create: items },
@@ -232,6 +312,9 @@ router.get("/rfqs", auth_1.authenticate, async (_req, res) => {
 // POST /api/inventory/rfqs
 router.post("/rfqs", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateRFQ(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const rfq = await prisma_1.prisma.rFQ.create({ data: req.body });
         res.status(201).json({ success: true, data: rfq });
     }
@@ -242,6 +325,9 @@ router.post("/rfqs", auth_1.authenticate, async (req, res) => {
 // PUT /api/inventory/rfqs/:id
 router.put("/rfqs/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateRFQ(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const rfq = await prisma_1.prisma.rFQ.update({
             where: { id: req.params.id },
             data: {

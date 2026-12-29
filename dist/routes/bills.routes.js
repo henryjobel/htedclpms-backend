@@ -19,6 +19,7 @@ router.get("/", auth_1.authenticate, async (req, res) => {
                 project: { select: { name: true } },
                 supplier: { select: { name: true } },
                 contractor: { select: { name: true } },
+                po: { select: { id: true, poNumber: true, totalAmount: true, status: true } },
             },
             orderBy: { createdAt: "desc" },
         });

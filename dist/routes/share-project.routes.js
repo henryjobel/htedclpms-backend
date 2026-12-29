@@ -4,6 +4,28 @@ const express_1 = require("express");
 const prisma_1 = require("../lib/prisma");
 const auth_1 = require("../middleware/auth");
 const router = (0, express_1.Router)();
+function validateAssignment(body) {
+    const shareCount = Number(body.shareCount ?? 0);
+    const shareValue = Number(body.shareValue ?? 0);
+    if (!body.investorId || !body.projectId)
+        return "investorId and projectId are required";
+    if (!Number.isInteger(shareCount) || shareCount < 0)
+        return "shareCount must be a non-negative integer";
+    if (!Number.isFinite(shareValue) || shareValue < 0)
+        return "shareValue must be a non-negative number";
+    return null;
+}
+function validateConfig(body) {
+    const totalShares = Number(body.totalShares ?? 0);
+    const shareValue = Number(body.shareValue ?? 0);
+    if (!body.configName || String(body.configName).trim() === "")
+        return "configName is required";
+    if (!Number.isInteger(totalShares) || totalShares < 0)
+        return "totalShares must be a non-negative integer";
+    if (!Number.isFinite(shareValue) || shareValue < 0)
+        return "shareValue must be a non-negative number";
+    return null;
+}
 // ── Share Assignments ────────────────────────────────────────────────
 router.get("/assignments", auth_1.authenticate, async (_req, res) => {
     try {
@@ -22,6 +44,9 @@ router.get("/assignments", auth_1.authenticate, async (_req, res) => {
 });
 router.post("/assignments", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateAssignment(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const assignment = await prisma_1.prisma.shareAssignment.create({ data: req.body });
         res.status(201).json({ success: true, data: assignment });
     }
@@ -31,6 +56,9 @@ router.post("/assignments", auth_1.authenticate, async (req, res) => {
 });
 router.put("/assignments/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateAssignment(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const assignment = await prisma_1.prisma.shareAssignment.update({ where: { id: req.params.id }, data: req.body });
         res.json({ success: true, data: assignment });
     }
@@ -62,6 +90,9 @@ router.get("/configs", auth_1.authenticate, async (_req, res) => {
 });
 router.post("/configs", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateConfig(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const config = await prisma_1.prisma.shareProjectConfig.create({ data: req.body });
         res.status(201).json({ success: true, data: config });
     }
@@ -71,6 +102,9 @@ router.post("/configs", auth_1.authenticate, async (req, res) => {
 });
 router.put("/configs/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateConfig(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const config = await prisma_1.prisma.shareProjectConfig.update({ where: { id: req.params.id }, data: req.body });
         res.json({ success: true, data: config });
     }

@@ -1,9 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+const installment_receipts_1 = require("../lib/installment-receipts");
 const express_1 = require("express");
 const prisma_1 = require("../lib/prisma");
 const auth_1 = require("../middleware/auth");
 const voucher_number_1 = require("../lib/voucher-number");
+const real_estate_validation_1 = require("../lib/real-estate-validation");
 const router = (0, express_1.Router)();
 async function ensureAccount(code, name, type) {
     return prisma_1.prisma.account.upsert({
@@ -113,13 +115,13 @@ function formatMonthKey(date) {
 }
 function buildCashFlowSeries(schedules, bills) {
     const monthMap = {};
-    schedules.forEach((schedule) => {
+    schedules.flatMap(installment_receipts_1.receiptsFor).forEach((schedule) => {
         if (!schedule.paidDate)
             return;
         const key = formatMonthKey(new Date(schedule.paidDate));
         if (!monthMap[key])
             monthMap[key] = { inflow: 0, outflow: 0 };
-        monthMap[key].inflow += schedule.paidAmount;
+        monthMap[key].inflow += schedule.amount;
     });
     bills.forEach((bill) => {
         if (bill.status !== "paid")
@@ -216,9 +218,33 @@ router.get("/vouchers", auth_1.authenticate, async (req, res) => {
 // POST /api/accounts/vouchers
 router.post("/vouchers", auth_1.authenticate, async (req, res) => {
     try {
-        const { type, projectId, amount, description, entries, voucherDate, debitAccountId, creditAccountId, boqItemId, boqCostType, } = req.body;
+        const { type, projectId, amount, description, entries, voucherDate, debitAccountId, creditAccountId, boqItemId, boqCostType, paymentMethod, } = req.body;
+        const allowedVoucherTypes = ["RECEIPT", "PAYMENT", "CONTRA", "JOURNAL", "ADJUSTMENT"];
         const voucherNo = await (0, voucher_number_1.generateVoucherNo)(type);
         const voucherAmount = Number(amount || 0);
+        if (!allowedVoucherTypes.includes(String(type))) {
+            throw new Error("Invalid voucher type");
+        }
+        if (!Number.isFinite(voucherAmount) || voucherAmount <= 0) {
+            throw new Error("Voucher amount must be greater than zero");
+        }
+        const allowedPaymentMethods = ["CASH", "BANK", "BKASH", "NAGAD", "CHEQUE"];
+        if (paymentMethod && !allowedPaymentMethods.includes(String(paymentMethod))) {
+            throw new Error("Invalid payment method");
+        }
+        if (voucherDate && Number.isNaN(new Date(voucherDate).getTime())) {
+            throw new Error("Invalid voucher date");
+        }
+        if (debitAccountId && creditAccountId && debitAccountId === creditAccountId) {
+            throw new Error("Debit and credit accounts must be different");
+        }
+        for (const accountId of [debitAccountId, creditAccountId]) {
+            if (accountId) {
+                const account = await prisma_1.prisma.account.findUnique({ where: { id: accountId } });
+                if (!account || !account.isActive)
+                    throw new Error("Debit/credit account not found or inactive");
+            }
+        }
         if (boqItemId && ["RECEIPT", "CONTRA"].includes(type)) {
             throw new Error("Only construction expense vouchers can be linked to a BOQ item");
         }
@@ -251,7 +277,8 @@ router.post("/vouchers", auth_1.authenticate, async (req, res) => {
                 description,
                 voucherDate: voucherDate ? new Date(voucherDate) : undefined,
                 userId: req.user.id,
-                status: projectId ? "approved" : undefined,
+                status: "pending",
+                paymentMethod: paymentMethod || undefined,
                 ledgerEntries: { create: ledgerEntries },
             },
             include: { ledgerEntries: { include: { account: true } } },
@@ -279,8 +306,11 @@ router.patch("/vouchers/:id/approve", auth_1.authenticate, async (req, res) => {
         const existingVoucher = await prisma_1.prisma.voucher.findUnique({ where: { id: voucherId } });
         if (!existingVoucher)
             return res.status(404).json({ error: "Voucher not found" });
-        if (existingVoucher.status === "approved") {
+        if (String(existingVoucher.status).toLowerCase() === "approved") {
             return res.json({ success: true, data: existingVoucher });
+        }
+        if (String(existingVoucher.status).toLowerCase() !== "pending") {
+            return res.status(409).json({ error: `Only a pending voucher can be approved (current status: ${existingVoucher.status})` });
         }
         const eligibleRoles = await getEligibleApprovalRoles("VOUCHER", existingVoucher.amount);
         if (eligibleRoles.length > 0 && !eligibleRoles.includes(req.user.role)) {
@@ -307,6 +337,151 @@ router.patch("/vouchers/:id/approve", auth_1.authenticate, async (req, res) => {
         res.status(500).json({ error: "Server error" });
     }
 });
+// PUT|PATCH /api/accounts/vouchers/:id — edit a PENDING voucher only.
+// Approved vouchers are posted to the ledger and must not change; editing
+// one is rejected with 409. Ledger entries are rebuilt and any BOQ cost
+// linkage is reversed/re-applied so totals stay in sync. voucherNo, status
+// and creator are immutable here (approval goes through /approve).
+async function updateVoucher(req, res) {
+    try {
+        const voucherId = req.params.id;
+        const existing = await prisma_1.prisma.voucher.findUnique({
+            where: { id: voucherId },
+            include: { ledgerEntries: true },
+        });
+        if (!existing)
+            return res.status(404).json({ error: "Voucher not found" });
+        if (String(existing.status).toLowerCase() === "approved") {
+            return res.status(409).json({ error: "Approved voucher cannot be edited" });
+        }
+        if (String(existing.status).toLowerCase() !== "pending") {
+            return res.status(409).json({ error: `Only a pending voucher can be edited (current status: ${existing.status})` });
+        }
+        const body = req.body ?? {};
+        const allowedVoucherTypes = ["RECEIPT", "PAYMENT", "CONTRA", "JOURNAL", "ADJUSTMENT"];
+        const type = body.type !== undefined ? String(body.type) : existing.type;
+        if (!allowedVoucherTypes.includes(type))
+            throw new Error("Invalid voucher type");
+        const amount = body.amount !== undefined ? Number(body.amount) : existing.amount;
+        if (!Number.isFinite(amount) || amount <= 0)
+            throw new Error("Voucher amount must be greater than zero");
+        const allowedPaymentMethods = ["CASH", "BANK", "BKASH", "NAGAD", "CHEQUE"];
+        const paymentMethod = body.paymentMethod !== undefined ? (body.paymentMethod || null) : existing.paymentMethod;
+        if (paymentMethod && !allowedPaymentMethods.includes(String(paymentMethod))) {
+            throw new Error("Invalid payment method");
+        }
+        const voucherDate = body.voucherDate !== undefined
+            ? (body.voucherDate ? new Date(body.voucherDate) : existing.voucherDate)
+            : existing.voucherDate;
+        if (Number.isNaN(voucherDate.getTime()))
+            throw new Error("Invalid voucher date");
+        const projectId = body.projectId !== undefined ? (body.projectId || null) : existing.projectId;
+        if (projectId) {
+            const project = await prisma_1.prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+            if (!project)
+                throw new Error("Project not found");
+        }
+        const description = body.description !== undefined ? (body.description || null) : existing.description;
+        let boqItemId = body.boqItemId !== undefined ? (body.boqItemId || null) : existing.boqItemId;
+        if (boqItemId && ["RECEIPT", "CONTRA"].includes(type)) {
+            if (body.boqItemId !== undefined)
+                throw new Error("Only construction expense vouchers can be linked to a BOQ item");
+            boqItemId = null; // type changed away from expense: drop the stale link
+        }
+        const boqCostType = boqItemId
+            ? ((body.boqCostType ?? existing.boqCostType) === "labor" ? "labor" : "material")
+            : null;
+        if (boqItemId) {
+            const boqItem = await prisma_1.prisma.bOQItem.findUnique({ where: { id: boqItemId } });
+            if (!boqItem)
+                throw new Error("BOQ item not found");
+            if (!projectId || boqItem.projectId !== projectId) {
+                throw new Error("BOQ item must belong to the selected project");
+            }
+        }
+        // Reuse the existing debit/credit accounts when the type is unchanged
+        // and the caller did not pick new ones; a type change re-infers defaults.
+        const typeUnchanged = type === existing.type;
+        const debitAccountId = body.debitAccountId
+            || (typeUnchanged ? existing.ledgerEntries.find((e) => e.debit > 0)?.accountId : undefined);
+        const creditAccountId = body.creditAccountId
+            || (typeUnchanged ? existing.ledgerEntries.find((e) => e.credit > 0)?.accountId : undefined);
+        if (debitAccountId && creditAccountId && debitAccountId === creditAccountId) {
+            throw new Error("Debit and credit accounts must be different");
+        }
+        for (const accountId of [debitAccountId, creditAccountId]) {
+            if (accountId) {
+                const account = await prisma_1.prisma.account.findUnique({ where: { id: accountId } });
+                if (!account || !account.isActive)
+                    throw new Error("Debit/credit account not found or inactive");
+            }
+        }
+        const ledgerEntries = await buildVoucherLedgerEntries({
+            type,
+            projectId: projectId ?? undefined,
+            amount,
+            description: description ?? undefined,
+            entries: body.entries,
+            voucherDate,
+            debitAccountId,
+            creditAccountId,
+        });
+        const expenseTypes = ["PAYMENT", "JOURNAL", "ADJUSTMENT"];
+        const voucher = await prisma_1.prisma.$transaction(async (tx) => {
+            if (existing.boqItemId && expenseTypes.includes(existing.type)) {
+                await tx.bOQItem.update({
+                    where: { id: existing.boqItemId },
+                    data: {
+                        [existing.boqCostType === "labor" ? "laborCost" : "materialCost"]: { decrement: existing.amount },
+                        totalCost: { decrement: existing.amount },
+                    },
+                });
+            }
+            await tx.ledgerEntry.deleteMany({ where: { voucherId } });
+            const updated = await tx.voucher.update({
+                where: { id: voucherId },
+                data: {
+                    type: type,
+                    projectId,
+                    boqItemId,
+                    boqCostType,
+                    amount,
+                    description,
+                    voucherDate,
+                    paymentMethod,
+                },
+            });
+            await tx.ledgerEntry.createMany({
+                data: ledgerEntries.map((entry) => ({ ...entry, voucherId })),
+            });
+            if (boqItemId && expenseTypes.includes(type)) {
+                await tx.bOQItem.update({
+                    where: { id: boqItemId },
+                    data: {
+                        [boqCostType === "labor" ? "laborCost" : "materialCost"]: { increment: amount },
+                        totalCost: { increment: amount },
+                    },
+                });
+            }
+            return updated;
+        });
+        const full = await prisma_1.prisma.voucher.findUnique({
+            where: { id: voucher.id },
+            include: {
+                project: { select: { name: true } },
+                createdBy: { select: { name: true } },
+                boqItem: { select: { id: true, description: true, phase: true, subcategory: true } },
+                ledgerEntries: { include: { account: true } },
+            },
+        });
+        res.json({ success: true, data: full });
+    }
+    catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+}
+router.put("/vouchers/:id", auth_1.authenticate, updateVoucher);
+router.patch("/vouchers/:id", auth_1.authenticate, updateVoucher);
 // GET /api/accounts/approval-logs
 router.get("/approval-logs", auth_1.authenticate, async (req, res) => {
     try {
@@ -404,65 +579,157 @@ router.get("/installments", auth_1.authenticate, async (_req, res) => {
 // POST /api/accounts/installments
 router.post("/installments", auth_1.authenticate, async (req, res) => {
     try {
-        const { client, clientPhone, projectId, unit, totalAmount, schedule } = req.body;
-        const installment = await prisma_1.prisma.installment.create({
-            data: {
-                client,
-                clientPhone,
-                projectId,
-                unit,
-                totalAmount,
-                schedule: { create: schedule },
-            },
-            include: { schedule: true },
+        const b = (0, real_estate_validation_1.asRecord)(req.body ?? {});
+        const client = (0, real_estate_validation_1.reqString)(b.client, "client", 200);
+        const clientPhone = (0, real_estate_validation_1.optString)(b.clientPhone, "clientPhone", 50);
+        const projectId = (0, real_estate_validation_1.reqString)(b.projectId, "projectId", 100);
+        const unit = (0, real_estate_validation_1.reqString)(b.unit, "unit", 100);
+        const totalAmount = (0, real_estate_validation_1.finiteNumber)(b.totalAmount, "totalAmount", { min: 0, exclusiveMin: true });
+        const downPayment = b.downPayment === undefined || b.downPayment === null || b.downPayment === ""
+            ? 0 : (0, real_estate_validation_1.finiteNumber)(b.downPayment, "downPayment", { min: 0 });
+        const saleId = (0, real_estate_validation_1.optString)(b.saleId, "saleId", 100);
+        const unitId = (0, real_estate_validation_1.optString)(b.unitId, "unitId", 100);
+        if (!Array.isArray(b.schedule) || b.schedule.length === 0)
+            throw (0, real_estate_validation_1.httpError)(400, "schedule must be a non-empty array");
+        if (b.schedule.length > real_estate_validation_1.MAX_INSTALLMENTS)
+            throw (0, real_estate_validation_1.httpError)(400, `schedule cannot have more than ${real_estate_validation_1.MAX_INSTALLMENTS} rows`);
+        let scheduleTotal = 0;
+        let schedulePaid = 0;
+        const schedule = b.schedule.map((row, i) => {
+            const r = (0, real_estate_validation_1.asRecord)(row);
+            const amount = (0, real_estate_validation_1.finiteNumber)(r.amount, `schedule[${i}].amount`, { min: 0, exclusiveMin: true });
+            const paidAmount = r.paidAmount === undefined || r.paidAmount === null || r.paidAmount === ""
+                ? 0 : (0, real_estate_validation_1.finiteNumber)(r.paidAmount, `schedule[${i}].paidAmount`, { min: 0 });
+            if (paidAmount > amount)
+                throw (0, real_estate_validation_1.httpError)(400, `schedule[${i}].paidAmount cannot exceed its amount`);
+            const status = r.status === undefined || r.status === null || r.status === ""
+                ? (paidAmount >= amount ? "paid" : paidAmount > 0 ? "partial" : "unpaid")
+                : (0, real_estate_validation_1.reqString)(r.status, `schedule[${i}].status`, 20).toLowerCase();
+            if (!["paid", "partial", "unpaid"].includes(status))
+                throw (0, real_estate_validation_1.httpError)(400, `schedule[${i}].status must be one of paid, partial, unpaid`);
+            scheduleTotal += amount;
+            schedulePaid += paidAmount;
+            return {
+                dueDate: (0, real_estate_validation_1.validDate)(r.dueDate, `schedule[${i}].dueDate`),
+                amount, paidAmount, status,
+                paidDate: paidAmount > 0
+                    ? (r.paidDate ? (0, real_estate_validation_1.validDate)(r.paidDate, `schedule[${i}].paidDate`) : new Date())
+                    : null,
+            };
+        });
+        if (scheduleTotal > totalAmount + 0.01)
+            throw (0, real_estate_validation_1.httpError)(400, "Schedule total cannot exceed totalAmount");
+        const installment = await prisma_1.prisma.$transaction(async (tx) => {
+            const project = await tx.project.findUnique({ where: { id: projectId }, select: { id: true } });
+            if (!project)
+                throw (0, real_estate_validation_1.httpError)(400, "Project not found");
+            if (unitId) {
+                const u = await tx.propertyUnit.findUnique({ where: { id: unitId }, select: { projectId: true } });
+                if (!u)
+                    throw (0, real_estate_validation_1.httpError)(400, "Unit not found");
+                if (u.projectId !== projectId)
+                    throw (0, real_estate_validation_1.httpError)(400, "Unit does not belong to the selected project");
+            }
+            if (saleId) {
+                const sale = await tx.propertySale.findUnique({ where: { id: saleId }, select: { projectId: true, unitId: true } });
+                if (!sale)
+                    throw (0, real_estate_validation_1.httpError)(400, "Sale not found");
+                if (sale.projectId !== projectId)
+                    throw (0, real_estate_validation_1.httpError)(400, "Sale does not belong to the selected project");
+                if (unitId && sale.unitId !== unitId)
+                    throw (0, real_estate_validation_1.httpError)(400, "Sale does not belong to the selected unit");
+                const existing = await tx.installment.findFirst({ where: { saleId }, select: { id: true } });
+                if (existing)
+                    throw (0, real_estate_validation_1.httpError)(409, "Installment plan already exists for this sale");
+            }
+            return tx.installment.create({
+                data: {
+                    client, clientPhone, projectId, unit, totalAmount, downPayment,
+                    saleId: saleId ?? undefined, unitId: unitId ?? undefined,
+                    paid: schedulePaid,
+                    status: schedulePaid >= totalAmount ? "COMPLETED" : "ACTIVE",
+                    schedule: { create: schedule },
+                },
+                include: { schedule: true },
+            });
         });
         res.status(201).json({ success: true, data: installment });
     }
-    catch {
-        res.status(500).json({ error: "Server error" });
+    catch (err) {
+        res.status((0, real_estate_validation_1.errorStatus)(err)).json({ error: err.message });
     }
 });
 // POST /api/accounts/installments/:id/pay
 router.post("/installments/:id/pay", auth_1.authenticate, async (req, res) => {
     try {
-        const { scheduleId, amount, paidDate } = req.body;
+        const b = (0, real_estate_validation_1.asRecord)(req.body ?? {});
+        const scheduleId = (0, real_estate_validation_1.reqString)(b.scheduleId, "scheduleId", 100);
+        // NaN used to slip past `paymentAmount <= 0` and corrupt paid totals.
+        const paymentAmount = (0, real_estate_validation_1.finiteNumber)(b.amount, "amount", { min: 0, exclusiveMin: true });
+        const paidDate = (0, installment_receipts_1.paymentDate)(b.paidDate);
         const installmentId = req.params.id;
-        const paymentAmount = Number(amount || 0);
-        if (!scheduleId || paymentAmount <= 0) {
-            return res.status(400).json({ error: "Valid schedule and payment amount are required" });
-        }
-        await prisma_1.prisma.$transaction(async (tx) => {
+        const result = await prisma_1.prisma.$transaction(async (tx) => {
             const schedule = await tx.installmentSchedule.findUnique({ where: { id: scheduleId } });
             if (!schedule || schedule.installmentId !== installmentId) {
-                throw new Error("Installment schedule not found");
+                throw (0, real_estate_validation_1.httpError)(404, "Installment schedule not found");
             }
+            const remaining = schedule.amount - schedule.paidAmount;
+            if (remaining <= 0)
+                throw (0, real_estate_validation_1.httpError)(400, "This installment is already fully paid");
+            if (paymentAmount > remaining) {
+                throw (0, real_estate_validation_1.httpError)(400, `Payment exceeds scheduled remaining amount (${remaining})`);
+            }
+            const installmentBefore = await tx.installment.findUnique({ where: { id: installmentId } });
+            if (!installmentBefore)
+                throw (0, real_estate_validation_1.httpError)(404, "Installment not found");
+            // Keep the linked sale in sync so due actually decreases — and refuse
+            // a payment the sale cannot absorb instead of silently capping it
+            // while the schedule still increments (the old desync).
+            const sale = (installmentBefore.saleId ? await tx.propertySale.findUnique({ where: { id: installmentBefore.saleId } }) : null)
+                || await tx.propertySale.findFirst({
+                    where: { projectId: installmentBefore.projectId, customerName: installmentBefore.client, unit: { unitNo: installmentBefore.unit } },
+                    orderBy: { saleDate: "desc" },
+                });
+            if (sale && sale.status === "CANCELLED")
+                throw (0, real_estate_validation_1.httpError)(400, "Cannot collect against a cancelled sale");
+            if (sale && paymentAmount > sale.saleAmount - sale.paidAmount)
+                throw (0, real_estate_validation_1.httpError)(400, `Payment exceeds sale due amount (${sale.saleAmount - sale.paidAmount})`);
             const newPaidAmount = schedule.paidAmount + paymentAmount;
-            if (newPaidAmount > schedule.amount) {
-                throw new Error("Payment exceeds scheduled amount");
-            }
             await tx.installmentSchedule.update({
                 where: { id: scheduleId },
                 data: {
                     paidAmount: newPaidAmount,
-                    paidDate: paidDate ? new Date(paidDate) : new Date(),
+                    ...(0, installment_receipts_1.changeReceipts)(schedule, paymentAmount, paidDate),
                     status: newPaidAmount >= schedule.amount ? "paid" : "partial",
                 },
             });
-            await tx.installment.update({
+            const planPaid = Math.min(installmentBefore.paid + paymentAmount, installmentBefore.totalAmount);
+            const installment = await tx.installment.update({
                 where: { id: installmentId },
-                data: { paid: { increment: paymentAmount } },
+                data: { paid: planPaid, status: planPaid >= installmentBefore.totalAmount ? "COMPLETED" : "ACTIVE" },
             });
+            if (sale) {
+                const paidAmount = sale.paidAmount + paymentAmount;
+                await tx.propertySale.update({
+                    where: { id: sale.id },
+                    data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+                });
+            }
+            return installment;
         });
-        res.json({ success: true, message: "Payment recorded" });
+        res.json({ success: true, data: result, message: "Payment recorded" });
     }
     catch (err) {
-        res.status(400).json({ error: err.message });
+        res.status((0, real_estate_validation_1.errorStatus)(err)).json({ error: err.message });
     }
 });
 // DELETE /api/accounts/installments/:id
 router.delete("/installments/:id", auth_1.authenticate, async (req, res) => {
     try {
         const installmentId = req.params.id;
+        const existing = await prisma_1.prisma.installment.findUnique({ where: { id: installmentId }, select: { id: true } });
+        if (!existing)
+            return res.status(404).json({ error: "Installment not found" });
         await prisma_1.prisma.$transaction([
             prisma_1.prisma.installmentSchedule.deleteMany({ where: { installmentId } }),
             prisma_1.prisma.installment.delete({ where: { id: installmentId } }),
@@ -470,7 +737,7 @@ router.delete("/installments/:id", auth_1.authenticate, async (req, res) => {
         res.json({ success: true, message: "Installment deleted" });
     }
     catch (err) {
-        res.status(400).json({ error: err.message });
+        res.status((0, real_estate_validation_1.errorStatus)(err)).json({ error: err.message });
     }
 });
 // GET /api/accounts/bank-accounts
@@ -818,20 +1085,25 @@ router.get("/cash-flow", auth_1.authenticate, async (_req, res) => {
 // GET /api/accounts/dashboard-summary
 router.get("/dashboard-summary", auth_1.authenticate, async (_req, res) => {
     try {
-        const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders] = await Promise.all([
-            prisma_1.prisma.project.findMany({ include: { projectExpenses: true, installments: true } }),
-            prisma_1.prisma.installment.findMany({ include: { schedule: true } }),
-            prisma_1.prisma.bill.findMany({ where: { status: "unpaid" } }),
-            prisma_1.prisma.product.findMany({ where: { isActive: true } }),
+        const [projects, installments, bills, products, requisitions, rfqs, purchaseOrders, sales, vouchers, paidBills] = await Promise.all([
+            prisma_1.prisma.project.findMany({ select: { status: true, budget: true, projectExpenses: { select: { amount: true } } } }),
+            prisma_1.prisma.installment.findMany({ select: { schedule: true } }),
+            prisma_1.prisma.bill.findMany({ where: { status: "unpaid" }, select: { amount: true } }),
+            prisma_1.prisma.product.findMany({ where: { isActive: true }, select: { stock: true, minStock: true } }),
             prisma_1.prisma.materialRequisition.count({ where: { status: "PENDING" } }),
             prisma_1.prisma.rFQ.count({ where: { status: "PENDING" } }),
             prisma_1.prisma.purchaseOrder.count({ where: { status: { in: ["DRAFT", "SENT"] } } }),
+            prisma_1.prisma.propertySale.findMany({ select: { paidAmount: true, dueAmount: true } }),
+            prisma_1.prisma.voucher.findMany({ where: { status: { in: ["approved", "APPROVED"] } }, select: { type: true, amount: true } }),
+            prisma_1.prisma.bill.findMany({ where: { status: "paid" } }),
         ]);
-        const paidBills = await prisma_1.prisma.bill.findMany({ where: { status: "paid" } });
-        const totalIncome = installments.reduce((a, i) => a + i.paid, 0);
-        const totalExpense = projects.flatMap((p) => p.projectExpenses).reduce((a, e) => a + e.amount, 0);
+        const salesCollected = sales.reduce((a, s2) => a + s2.paidAmount, 0);
+        const receiptVouchers = vouchers.filter((v) => v.type === "RECEIPT").reduce((a, v) => a + v.amount, 0);
+        const totalIncome = salesCollected + receiptVouchers;
+        const paymentVouchers = vouchers.filter((v) => v.type === "PAYMENT").reduce((a, v) => a + v.amount, 0);
+        const totalExpense = projects.flatMap((p) => p.projectExpenses).reduce((a, e) => a + e.amount, 0) + paymentVouchers;
         const accountsPayable = bills.reduce((a, b) => a + b.amount, 0);
-        const totalDue = installments.reduce((a, i) => a + (i.totalAmount - i.paid), 0);
+        const totalDue = sales.reduce((a, s2) => a + Math.max(s2.dueAmount, 0), 0);
         const lowStockItems = products.filter((p) => p.stock < p.minStock).length;
         const cashFlow = buildCashFlowSeries(installments.flatMap((inst) => inst.schedule), paidBills)
             .sort((a, b) => new Date(`1 ${a.month}`).getTime() - new Date(`1 ${b.month}`).getTime())
@@ -874,6 +1146,7 @@ router.get("/sales-forecast", auth_1.authenticate, async (req, res) => {
                 schedule: true,
             },
         });
+        const today = (0, installment_receipts_1.dhakaMidnight)(now);
         const forecastMap = {};
         const projectMap = {};
         for (let i = 0; i < months; i++) {
@@ -883,10 +1156,10 @@ router.get("/sales-forecast", auth_1.authenticate, async (req, res) => {
         installments.forEach((installment) => {
             const totalReceivable = installment.totalAmount - installment.paid;
             const overdueReceivable = installment.schedule
-                .filter((s) => s.status !== "paid" && new Date(s.dueDate) < now)
+                .filter((s) => s.status !== "paid" && new Date(s.dueDate) < today)
                 .reduce((sum, s) => sum + (s.amount - s.paidAmount), 0);
             const nextExpected = installment.schedule
-                .filter((s) => s.status !== "paid" && new Date(s.dueDate) >= now && new Date(s.dueDate) <= endMonth)
+                .filter((s) => s.status !== "paid" && new Date(s.dueDate) >= today && new Date(s.dueDate) <= endMonth)
                 .reduce((sum, s) => sum + (s.amount - s.paidAmount), 0);
             if (!projectMap[installment.projectId]) {
                 const unsoldUnits = Math.max(installment.project.totalUnits - installment.project.soldUnits, 0);
@@ -912,7 +1185,7 @@ router.get("/sales-forecast", auth_1.authenticate, async (req, res) => {
                 const amountLeft = schedule.amount - schedule.paidAmount;
                 if (amountLeft <= 0)
                     return;
-                if (dueDate < now) {
+                if (dueDate < today) {
                     const currentKey = formatMonthKey(startMonth);
                     if (!forecastMap[currentKey])
                         forecastMap[currentKey] = { expected: 0, overdue: 0 };

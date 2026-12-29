@@ -29,6 +29,8 @@ const documents_routes_1 = __importDefault(require("./routes/documents.routes"))
 const sites_routes_1 = __importDefault(require("./routes/sites.routes"));
 const gantt_routes_1 = __importDefault(require("./routes/gantt.routes"));
 const design_routes_1 = __importDefault(require("./routes/design.routes"));
+const directories_routes_1 = __importDefault(require("./routes/directories.routes"));
+const developer_agreement_routes_1 = __importDefault(require("./routes/developer-agreement.routes"));
 const error_handler_1 = require("./middleware/error-handler");
 const api_docs_1 = require("./lib/api-docs");
 const prisma_1 = require("./lib/prisma");
@@ -130,6 +132,8 @@ app.use("/api/documents", documents_routes_1.default);
 app.use("/api/sites", sites_routes_1.default);
 app.use("/api/gantt", gantt_routes_1.default);
 app.use("/api/design", design_routes_1.default);
+app.use("/api/directories", directories_routes_1.default);
+app.use("/api/developer-agreements", developer_agreement_routes_1.default);
 app.use(error_handler_1.notFound);
 app.use(error_handler_1.errorHandler);
 exports.default = app;

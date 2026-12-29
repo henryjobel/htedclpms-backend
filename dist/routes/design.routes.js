@@ -40,6 +40,17 @@ function optionalDate(value) {
     const date = new Date(String(value));
     return Number.isNaN(date.getTime()) ? undefined : date;
 }
+function validateDesignRecord(body) {
+    const feeAmount = Number(body.feeAmount ?? 0);
+    const paidAmount = Number(body.paidAmount ?? 0);
+    if (!Number.isFinite(feeAmount) || feeAmount < 0)
+        return "feeAmount must be a non-negative number";
+    if (!Number.isFinite(paidAmount) || paidAmount < 0)
+        return "paidAmount must be a non-negative number";
+    if (paidAmount > feeAmount)
+        return "paidAmount cannot exceed feeAmount";
+    return null;
+}
 function normalizeConsultantData(body) {
     return {
         name: String(body.name || "Unnamed Consultant"),
@@ -151,6 +162,9 @@ router.post("/records", auth_1.authenticate, async (req, res) => {
     try {
         if (!req.body.projectId)
             return res.status(400).json({ error: "projectId is required" });
+        const validationError = validateDesignRecord(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const record = await prisma_1.prisma.projectDesignRecord.create({ data: normalizeDesignRecordData(req.body) });
         res.status(201).json({ success: true, data: record });
     }
@@ -160,6 +174,9 @@ router.post("/records", auth_1.authenticate, async (req, res) => {
 });
 router.put("/records/:id", auth_1.authenticate, async (req, res) => {
     try {
+        const validationError = validateDesignRecord(req.body);
+        if (validationError)
+            return res.status(400).json({ error: validationError });
         const record = await prisma_1.prisma.projectDesignRecord.update({
             where: { id: req.params.id },
             data: normalizeDesignRecordData(req.body),
