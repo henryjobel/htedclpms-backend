@@ -1,4 +1,4 @@
-import { changeReceipts, paymentDate, receiptsFor } from "../lib/installment-receipts";
+import { changeReceipts, dhakaMidnight, paymentDate, receiptsFor } from "../lib/installment-receipts";
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
@@ -1228,6 +1228,7 @@ router.get("/sales-forecast", authenticate, async (req: Request, res: Response) 
       },
     });
 
+    const today = dhakaMidnight(now);
     const forecastMap: Record<string, { expected: number; overdue: number }> = {};
     const projectMap: Record<string, {
       projectId: string;
@@ -1249,10 +1250,10 @@ router.get("/sales-forecast", authenticate, async (req: Request, res: Response) 
     installments.forEach((installment) => {
       const totalReceivable = installment.totalAmount - installment.paid;
       const overdueReceivable = installment.schedule
-        .filter((s) => s.status !== "paid" && new Date(s.dueDate) < now)
+        .filter((s) => s.status !== "paid" && new Date(s.dueDate) < today)
         .reduce((sum, s) => sum + (s.amount - s.paidAmount), 0);
       const nextExpected = installment.schedule
-        .filter((s) => s.status !== "paid" && new Date(s.dueDate) >= now && new Date(s.dueDate) <= endMonth)
+        .filter((s) => s.status !== "paid" && new Date(s.dueDate) >= today && new Date(s.dueDate) <= endMonth)
         .reduce((sum, s) => sum + (s.amount - s.paidAmount), 0);
 
       if (!projectMap[installment.projectId]) {
@@ -1280,7 +1281,7 @@ router.get("/sales-forecast", authenticate, async (req: Request, res: Response) 
         const amountLeft = schedule.amount - schedule.paidAmount;
         if (amountLeft <= 0) return;
 
-        if (dueDate < now) {
+        if (dueDate < today) {
           const currentKey = formatMonthKey(startMonth);
           if (!forecastMap[currentKey]) forecastMap[currentKey] = { expected: 0, overdue: 0 };
           forecastMap[currentKey].overdue += amountLeft;

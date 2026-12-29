@@ -12,6 +12,15 @@ interface ScheduleBalance {
   receipts?: Receipt[];
 }
 
+export function dhakaMidnight(date = new Date()) {
+  const offset = 6 * 3600000;
+  return new Date(Math.floor((date.getTime() + offset) / 86400000) * 86400000 - offset);
+}
+
+export function overdueDays(due: Date, today: Date) {
+  return Math.max(0, (today.getTime() - dhakaMidnight(due).getTime()) / 86400000);
+}
+
 export function paymentDate(value: unknown) {
   if (value == null) return new Date();
   const date = validDate(value, "paidDate");

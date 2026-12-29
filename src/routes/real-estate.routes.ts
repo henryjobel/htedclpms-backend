@@ -8,7 +8,7 @@ import {
   scheduleRemaining, parseMaterialChoiceInput, enrichMaterialChoice,
   normalizeMaterialStatus, MAX_INSTALLMENTS,
 } from "../lib/real-estate-validation";
-import { changeReceipts, paymentDate, planCarryForward, type CarryRequest } from "../lib/installment-receipts";
+import { changeReceipts, dhakaMidnight, overdueDays, paymentDate, planCarryForward, type CarryRequest } from "../lib/installment-receipts";
 import { summarizeUnit } from "../lib/unit-summary";
 import { KHADEZA_A4, khadezaA4Due, khadezaA4Schedule } from "../lib/khadeza-a4-seed";
 
@@ -324,7 +324,7 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
     : null;
   if (scheduleId) {
     const selected = plan.schedule.find((row: { id: string }) => row.id === scheduleId);
-    if (!selected || delta > selected.amount - selected.paidAmount) {
+    if (!selected || delta > roundMoney(selected.amount - selected.paidAmount)) {
       throw httpError(409, "Installment changed. Refresh and check the remaining amount.");
     }
     plan.schedule = [selected];
@@ -334,10 +334,10 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
   for (const row of rows) {
     if (left <= 0) break;
     if (delta > 0) {
-      const remaining = row.amount - row.paidAmount;
+      const remaining = roundMoney(row.amount - row.paidAmount);
       if (remaining <= 0) continue;
-      const take = Math.min(remaining, left); left -= take;
-      const newPaid = row.paidAmount + take;
+      const take = Math.min(remaining, left); left = roundMoney(left - take);
+      const newPaid = roundMoney(row.paidAmount + take);
       await tx.installmentSchedule.update({ where: { id: row.id },
         data: { ...transfer?.source, paidAmount: newPaid, ...changeReceipts(row, take, received),
           status: transfer || newPaid >= row.amount ? "paid" : "partial" } });
@@ -353,7 +353,7 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
     }
   }
   const applied = Math.abs(delta) - left;
-  const planPaid = Math.max(0, Math.min(plan.totalAmount, plan.paid + (delta > 0 ? applied : -applied)));
+  const planPaid = Math.max(0, Math.min(plan.totalAmount, roundMoney(plan.paid + (delta > 0 ? applied : -applied))));
   await tx.installment.update({ where: { id: plan.id },
     data: { paid: planPaid, status: planPaid >= plan.totalAmount ? "COMPLETED" : "ACTIVE",
       ...(sale.customerPhone ? { clientPhone: sale.customerPhone } : {}),
@@ -509,12 +509,12 @@ router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
     const sum = summarizeUnit(unit, unit.sales, unit.bookings);
     const sale = sum.sale;
     const installment = sale ? await findPlanForSale(prisma, sale) : null;
-    const now = new Date();
+    const now = dhakaMidnight();
     const schedule = (installment?.schedule || []).map((r) => ({
       ...r,
       remaining: scheduleRemaining(r),
       overdue: scheduleRemaining(r) > 0 && r.dueDate < now,
-      daysOverdue: r.status !== "paid" && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0,
+      daysOverdue: r.status !== "paid" && r.dueDate < now ? overdueDays(r.dueDate, now) : 0,
     }));
     const nextDue = schedule.find((r) => r.remaining > 0) || null;
     const lastPayment = [...schedule].filter((r) => r.paidDate).sort((a, b) => +new Date(b.paidDate!) - +new Date(a.paidDate!))[0] || null;
@@ -550,7 +550,7 @@ router.patch("/units/:id/status", authenticate, async (req: Request, res: Respon
 // GET /api/real-estate/overdue-installments — unpaid/partial installments past due date
 router.get("/overdue-installments", authenticate, async (_req: Request, res: Response) => {
   try {
-    const now = new Date();
+    const now = dhakaMidnight();
     // Heal any plan whose Paid Amount edit was never allocated to installments.
     const saleIds = (await prisma.installment.findMany({ where: { saleId: { not: null } }, select: { saleId: true } }))
       .map((x) => x.saleId).filter(Boolean) as string[];
@@ -581,7 +581,7 @@ router.get("/overdue-installments", authenticate, async (_req: Request, res: Res
       phone: r.installment.clientPhone || (r.installment.saleId ? phoneBySale.get(r.installment.saleId) : undefined) || null,
       project: r.installment.project?.name || null, flat: r.installment.unit, dueDate: r.dueDate,
       amount: r.amount, paidAmount: r.paidAmount, remaining: r.amount - r.paidAmount,
-      daysOverdue: Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000),
+      daysOverdue: overdueDays(r.dueDate, now),
     }));
     res.json({ success: true, data, totalRemaining: data.reduce((a, r) => a + r.remaining, 0) });
   } catch (err: unknown) { res.status(500).json({ error: (err as Error).message }); }
@@ -869,18 +869,59 @@ async function checkSaleLinks(tx: any, links: { projectId: string; unitId: strin
   return unit;
 }
 
+function roundMoney(amount: number) {
+  return Math.round(amount * 100) / 100;
+}
+
+function validateMoney(...amounts: number[]) {
+  if (amounts.some(amount => !Number.isSafeInteger(Math.round(amount * 100)) ||
+      Math.abs(roundMoney(amount) - amount) > 0.000001)) {
+    throw httpError(400, "Enter a valid amount with up to two decimal places");
+  }
+}
+
+// Custom rows represent only the editable, unpaid part of a plan.
+function readInstallments(value: unknown, outstanding: number, soldAt: Date) {
+  if (!Array.isArray(value) || value.length > MAX_INSTALLMENTS) {
+    throw httpError(400, "Invalid installment list");
+  }
+  const rows = value.map((item) => {
+    const row = asRecord(item);
+    const dueDate = validDate(row.dueDate, "Due date");
+    if (dhakaMidnight(dueDate) < dhakaMidnight(soldAt)) {
+      throw httpError(400, "Installments cannot start before the sale date");
+    }
+    const amount = finiteNumber(row.amount, "Installment amount", { min: 0, exclusiveMin: true });
+    validateMoney(amount);
+    return { dueDate, amount, label: optString(row.label, "Milestone", 200) || null,
+      paidAmount: 0, status: "unpaid" };
+  });
+  const total = rows.reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+  if (total !== Math.round(outstanding * 100)) {
+    throw httpError(400, "Installments must add up to the outstanding balance");
+  }
+  return rows;
+}
+
 router.post("/sales", authenticate, async (req: Request, res: Response) => {
   try {
     const input = parseSaleInput(req.body);
     const { data, saleAmount, downPayment, paidAmount } = input;
-    const due = saleAmount - paidAmount;
+    const due = roundMoney(saleAmount - paidAmount);
     // Validate installment terms up front so a bad count/amount/date fails
     // the whole sale instead of silently skipping the schedule.
     let schedule: ReturnType<typeof buildSchedule> | null = null;
     let count = input.installmentCount ?? undefined;
     if (!count && input.installmentAmount && due > 0)
       count = Math.min(Math.ceil(due / input.installmentAmount), MAX_INSTALLMENTS);
-    if (count) {
+    if (req.body.installments !== undefined) {
+      validateMoney(saleAmount, downPayment, paidAmount);
+      const soldAt = (data.saleDate as Date) || new Date();
+      if (dhakaMidnight(soldAt) > dhakaMidnight()) throw httpError(400, "Sale date cannot be in the future");
+      const rows = readInstallments(req.body.installments, due, soldAt);
+      count = rows.length || undefined;
+      schedule = rows.length ? rows : null;
+    } else if (count) {
       if (due <= 0) throw httpError(400, "Installments need a due amount; this sale is fully paid");
       const start = input.installmentStartDate || (() => {
         const d = (data.saleDate as Date | undefined) || new Date();
@@ -1045,13 +1086,71 @@ router.get("/sales/:id/installment-plan", authenticate, async (req: Request, res
     const plan = await findPlanForSale(prisma, sale);
     if (!plan) return res.json({ success: true, data: null });
     const project = await prisma.project.findUnique({ where: { id: plan.projectId }, select: { name: true } });
-    const now = new Date();
+    const now = dhakaMidnight();
     res.json({ success: true, data: { ...plan, project,
       clientPhone: plan.clientPhone || sale.customerPhone || await resolveCustomerPhone(prisma, sale),
       schedule: plan.schedule.map((r: any) => ({ ...r, remaining: scheduleRemaining(r),
         overdue: scheduleRemaining(r) > 0 && r.dueDate < now,
-        daysOverdue: scheduleRemaining(r) > 0 && r.dueDate < now ? Math.floor((now.getTime() - r.dueDate.getTime()) / 86400000) : 0 })) } });
+        daysOverdue: scheduleRemaining(r) > 0 && r.dueDate < now ? overdueDays(r.dueDate, now) : 0 })) } });
   } catch (err: unknown) { res.status(errorStatus(err, 500)).json({ error: (err as Error).message }); }
+});
+
+// Update the agreement and its unpaid schedule together. A recorded payment
+// or transfer fixes that row's identity, dates, amount and receipt history.
+router.put("/sales/:id/installment-plan", authenticate, async (req: Request, res: Response) => {
+  try {
+    const body = asRecord(req.body);
+    const saleAmount = finiteNumber(body.saleAmount, "Sale price", { min: 0, exclusiveMin: true });
+    const downPayment = finiteNumber(body.downPayment, "Down payment", { min: 0 });
+    const saleDate = validDate(body.saleDate, "Sale date");
+    validateMoney(saleAmount, downPayment);
+    if (dhakaMidnight(saleDate) > dhakaMidnight()) throw httpError(400, "Sale date cannot be in the future");
+    const result = await prisma.$transaction(async (tx) => {
+      const sale = await tx.propertySale.findUnique({
+        where: { id: req.params.id as string }, include: { unit: { select: { unitNo: true } } },
+      });
+      if (!sale || sale.status === "CANCELLED") throw httpError(404, "Active sale not found");
+      const plan = await findPlanForSale(tx, sale);
+      if (sale.updatedAt.toISOString() !== body.saleVersion ||
+          (plan?.updatedAt.toISOString() ?? null) !== body.planVersion) {
+        throw httpError(409, "The sale or payment history changed. Reopen the flat before editing.");
+      }
+      const paidAmount = Math.round((sale.paidAmount - sale.downPayment + downPayment) * 100) / 100;
+      if (paidAmount < downPayment || saleAmount < paidAmount) {
+        throw httpError(400, "Sale price must cover all payments already received");
+      }
+      const dueAmount = Math.round((saleAmount - paidAmount) * 100) / 100;
+      const locked = (plan?.schedule ?? []).filter(row => row.paidAmount > 0 || row.carriedIn || row.carriedOut);
+      if (locked.some(row => dhakaMidnight(row.dueDate) < dhakaMidnight(saleDate))) {
+        throw httpError(400, "Sale date is after a recorded installment");
+      }
+      const lockedDue = locked.reduce((sum, row) => sum + scheduleRemaining(row), 0);
+      const rows = readInstallments(body.installments, dueAmount - lockedDue, saleDate);
+      const count = locked.length + rows.length;
+      if (count > MAX_INSTALLMENTS) throw httpError(400, "Too many installments");
+      const updated = await tx.propertySale.update({
+        where: { id: sale.id },
+        data: { saleDate, saleAmount, downPayment, paidAmount, dueAmount, installmentCount: count || null,
+          installmentAmount: null, status: !dueAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "DUE" },
+      });
+      const planData = {
+        downPayment, totalAmount: Math.round(((plan?.paid ?? 0) + dueAmount) * 100) / 100,
+        status: dueAmount ? "ACTIVE" : "COMPLETED", saleId: sale.id,
+      };
+      if (plan) {
+        const editableIds = plan.schedule.filter(row => !row.paidAmount && !row.carriedIn && !row.carriedOut).map(row => row.id);
+        if (editableIds.length) await tx.installmentSchedule.deleteMany({ where: { installmentId: plan.id, id: { in: editableIds } } });
+        await tx.installment.update({ where: { id: plan.id }, data: { ...planData, ...(rows.length ? { schedule: { create: rows } } : {}) } });
+      } else if (rows.length) {
+        await tx.installment.create({ data: { ...planData, client: sale.customerName, clientPhone: sale.customerPhone,
+          projectId: sale.projectId, unitId: sale.unitId, unit: sale.unit.unitNo, paid: 0, schedule: { create: rows } } });
+      }
+      return updated;
+    });
+    res.json({ success: true, data: result });
+  } catch (err: unknown) {
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
+  }
 });
 
 // POST /api/real-estate/sales/:id/installment-plan
@@ -1116,12 +1215,13 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
       if (b.expectedPaidAmount !== undefined && b.expectedPaidAmount !== sale.paidAmount) {
         throw httpError(409, "Payment balance changed. Reopen the flat to check the latest payments.");
       }
-      const due = sale.saleAmount - sale.paidAmount;
+      validateMoney(amount);
+      const due = roundMoney(sale.saleAmount - sale.paidAmount);
       if (amount > due) throw httpError(400, `Collection exceeds due amount (${due})`);
-      const paidAmount = sale.paidAmount + amount;
+      const paidAmount = roundMoney(sale.paidAmount + amount);
       const upd = await tx.propertySale.update({
         where: { id: sale.id },
-        data: { paidAmount, dueAmount: sale.saleAmount - paidAmount, status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
+        data: { paidAmount, dueAmount: roundMoney(sale.saleAmount - paidAmount), status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
       });
       const scheduleId = b.scheduleId == null ? undefined : reqString(b.scheduleId, "scheduleId", 100);
       await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId, b.carryForward);
@@ -1249,11 +1349,11 @@ router.get("/project-hub/:projectId", authenticate, async (req: Request, res: Re
     ]);
     const unitNoById = new Map(units.map((u: any) => [u.id, u.unitNo]));
     const materialChoices = rawMaterials.map((m: any) => enrichMaterialChoice(m, unitNoById));
-    const now = new Date();
+    const now = dhakaMidnight();
     const enrich = (rows: any[]) => rows.map((r: any) => {
       const remaining = scheduleRemaining(r);
       const overdue = remaining > 0 && new Date(r.dueDate) < now;
-      return { ...r, remaining, overdue, daysOverdue: overdue ? Math.floor((now.getTime() - new Date(r.dueDate).getTime()) / 86400000) : 0 };
+      return { ...r, remaining, overdue, daysOverdue: overdue ? overdueDays(r.dueDate, now) : 0 };
     });
     // A flat's installments come from its sale's plan; unit-only legacy plans are a
     // fallback. Matching both (the old OR) double-counted schedule rows.

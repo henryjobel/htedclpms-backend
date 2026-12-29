@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { dhakaMidnight, overdueDays, planCarryForward } from "../src/lib/installment-receipts";
 import {
   buildSchedule,
   enrichMaterialChoice,
@@ -8,6 +9,26 @@ import {
   parseMaterialChoiceInput,
   scheduleRemaining,
 } from "../src/lib/real-estate-validation";
+
+test("installment becomes overdue at the next Dhaka midnight", () => {
+  const due = new Date("2026-12-27");
+  assert.equal(overdueDays(due, dhakaMidnight(new Date("2026-12-27T17:59:59Z"))), 0);
+  assert.equal(overdueDays(due, dhakaMidnight(new Date("2026-12-27T18:00:00Z"))), 1);
+});
+
+test("carry only the unpaid balance and reject a changed next installment", () => {
+  const rows = [
+    { id: "a", dueDate: new Date("2027-01-01"), amount: 5000, paidAmount: 0 },
+    { id: "b", dueDate: new Date("2027-02-01"), amount: 5000, paidAmount: 0 },
+  ];
+  const request = { targetId: "b", balance: 3000, targetRemaining: 5000 };
+  const change = planCarryForward(rows, "a", 2000, request);
+  assert.equal(change.source.amount, 2000);
+  assert.equal(change.target.amount, 8000);
+  assert.equal(change.target.carriedIn, 3000);
+  rows[1].paidAmount = 500;
+  assert.throws(() => planCarryForward(rows, "a", 2000, request), /Schedule changed/);
+});
 
 test("buildSchedule sums exactly to due, last row absorbs remainder", () => {
   const rows = buildSchedule(100000, 3, new Date("2026-02-01"));
