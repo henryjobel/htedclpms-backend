@@ -1,4 +1,6 @@
 import { changeReceipts, dhakaMidnight, paymentDate, receiptsFor } from "../lib/installment-receipts";
+import { accountBookMovements } from "../lib/account-book-movements";
+import { accountBookRecords } from "../lib/account-book";
 import { Router, Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import { authenticate } from "../middleware/auth";
@@ -826,10 +828,14 @@ router.post("/bank-transactions", authenticate, async (req: Request, res: Respon
       });
       if (!account) throw new Error("Bank account not found");
 
+      const projectId = req.body.projectId || undefined;
+      if (projectId && !await tx.project.findUnique({ where: { id: projectId }, select: { id: true } }))
+        throw httpError(400, "Project not found");
       const nextBalance = isCredit ? account.balance + amount : account.balance - amount;
       const created = await tx.bankTransaction.create({
         data: {
           bankAccountId: account.id,
+          projectId,
           type: isCredit ? "credit" : "debit",
           amount,
           description: req.body.description,
@@ -871,6 +877,78 @@ router.delete("/bank-transactions/:id", authenticate, async (req: Request, res: 
     res.json({ success: true });
   } catch (err: unknown) {
     res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// A manual entry and its cash/bank movements must commit together.
+router.post("/account-book/entries", authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const b = asRecord(req.body);
+    const requestId = reqString(b.requestId, "requestId", 36);
+    if (!/^[a-f0-9-]{36}$/i.test(requestId)) throw httpError(400, "Invalid entry reference");
+    const id = "book-" + requestId;
+    const previous = await prisma.voucher.findUnique({ where: { id }, select: { userId: true } });
+    if (previous?.userId === req.user!.id) return res.json({ success: true });
+    const type = reqString(b.type, "type", 12);
+    if (type !== "RECEIPT" && type !== "PAYMENT" && type !== "CONTRA") throw httpError(400, "Invalid entry type");
+    const amount = finiteNumber(b.amount, "amount", { min: 0, exclusiveMin: true });
+    const date = b.transDate ? validDate(b.transDate, "transDate") : new Date();
+    const description = optString(b.description, "description", 2000) ?? type;
+    const projectId = optString(b.projectId, "projectId", 100) ?? undefined;
+    const accountId = reqString(b.accountId, "accountId", 100);
+    const toId = type === "CONTRA" ? reqString(b.toAccountId, "toAccountId", 100) : undefined;
+    if (toId === accountId) throw httpError(400, "Choose two different accounts");
+    const accounts = await prisma.bankAccount.findMany({ where: { id: { in: toId ? [accountId, toId] : [accountId] }, isActive: true } });
+    const account = accounts.find(a => a.id === accountId);
+    const to = accounts.find(a => a.id === toId);
+    if (!account || (toId && !to)) throw httpError(400, "Choose an active account");
+    async function ledgerAccount(a: typeof accounts[number]) {
+      const cash = [a.type, a.name, a.bankName].join(" ").toLowerCase().includes("cash");
+      return cash ? ensureAccount("1001", "Cash in Hand", "CASH") : ensureAccount("1002", "Bank Account", "BANK");
+    }
+    const fromLedger = await ledgerAccount(account);
+    const toLedger = to ? await ledgerAccount(to) : undefined;
+    const entries = await buildVoucherLedgerEntries({ type, amount, projectId, description, voucherDate: date,
+      debitAccountId: type === "RECEIPT" ? fromLedger.id : undefined,
+      creditAccountId: type === "PAYMENT" ? fromLedger.id : undefined,
+      entries: toLedger ? [{ accountId: fromLedger.id, credit: amount }, { accountId: toLedger.id, debit: amount }] : undefined,
+    });
+    const voucherNo = await generateVoucherNo(type);
+    await prisma.$transaction(async tx => {
+      if (projectId && !await tx.project.findUnique({ where: { id: projectId }, select: { id: true } }))
+        throw httpError(400, "Project not found");
+      await tx.voucher.create({ data: { id, voucherNo, type, amount, description, projectId, voucherDate: date,
+        userId: req.user!.id, status: "pending", ledgerEntries: { create: entries } } });
+      async function movement(bankAccountId: string, credit: boolean) {
+        const updated = await tx.bankAccount.update({ where: { id: bankAccountId, isActive: true },
+          data: { balance: { increment: credit ? amount : -amount } } });
+        await tx.bankTransaction.create({ data: { id: id + (credit ? "-credit" : "-debit"), bankAccountId, projectId, amount, description,
+          type: credit ? "credit" : "debit", transDate: date, balance: updated.balance } });
+      }
+      await movement(accountId, type === "RECEIPT");
+      if (toId) await movement(toId, true);
+    });
+    res.status(201).json({ success: true });
+  } catch (err) {
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
+  }
+});
+
+router.get("/account-book/movements", authenticate, async (req, res) => {
+  try {
+    const projectId = req.query.projectId ? reqString(req.query.projectId, "projectId", 100) : undefined;
+    res.json({ success: true, data: await accountBookMovements(projectId) });
+  } catch {
+    res.status(500).json({ error: "Could not load money movements" });
+  }
+});
+
+router.get("/account-book/records", authenticate, async (req, res) => {
+  try {
+    const projectId = req.query.projectId ? reqString(req.query.projectId, "projectId", 100) : undefined;
+    res.json({ success: true, data: await accountBookRecords(projectId) });
+  } catch {
+    res.status(500).json({ error: "Could not load account book records" });
   }
 });
 

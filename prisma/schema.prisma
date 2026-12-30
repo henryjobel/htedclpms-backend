@@ -680,6 +680,7 @@ model BankAccount {
 }
 
 model BankTransaction {
+  projectId     String?
   id            String      @id @default(cuid()) @map("_id")
   bankAccount   BankAccount @relation(fields: [bankAccountId], references: [id])
   bankAccountId String
