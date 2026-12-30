@@ -1,6 +1,8 @@
 import { httpError, validDate } from "./real-estate-validation";
 
 interface Receipt {
+  method?: string | null;
+  chequeNo?: string | null;
   paidDate: Date | null;
   amount: number;
   legacy: boolean;
@@ -36,12 +38,13 @@ export function receiptsFor(row: ScheduleBalance): Receipt[] {
 }
 
 // Corrections undo the most recently entered amounts first, including backdated entries.
-export function changeReceipts(row: ScheduleBalance, delta: number, date: Date) {
+export function changeReceipts(row: ScheduleBalance, delta: number, date: Date, method?: string, chequeNo?: string) {
   const receipts = receiptsFor(row).map(receipt => ({ ...receipt }));
-  if (delta > 0) receipts.push({ amount: delta, paidDate: date, legacy: false });
+  if (delta > 0) receipts.push({ amount: delta, paidDate: date, legacy: false, method, chequeNo });
   let undo = -delta;
   while (undo > 0 && receipts.length) {
     const last = receipts[receipts.length - 1];
+    if (last.chequeNo) throw httpError(409, "A cleared cheque cannot be reversed through a sale edit");
     const removed = Math.min(undo, last.amount);
     undo -= removed;
     last.amount -= removed;

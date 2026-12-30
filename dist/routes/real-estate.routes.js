@@ -299,7 +299,7 @@ async function findPlanForSale(tx, sale) {
             include, orderBy: { createdAt: "desc" },
         });
 }
-async function allocateToSchedule(tx, sale, delta, received = new Date(), scheduleId, carryForward) {
+async function allocateToSchedule(tx, sale, delta, received = new Date(), scheduleId, carryForward, method) {
     if (!delta)
         return;
     const plan = await findPlanForSale(tx, sale);
@@ -332,7 +332,7 @@ async function allocateToSchedule(tx, sale, delta, received = new Date(), schedu
             left = roundMoney(left - take);
             const newPaid = roundMoney(row.paidAmount + take);
             await tx.installmentSchedule.update({ where: { id: row.id },
-                data: { ...transfer?.source, paidAmount: newPaid, ...(0, installment_receipts_1.changeReceipts)(row, take, received),
+                data: { ...transfer?.source, paidAmount: newPaid, ...(0, installment_receipts_1.changeReceipts)(row, take, received, method),
                     status: transfer || newPaid >= row.amount ? "paid" : "partial" } });
             if (transfer) {
                 await tx.installmentSchedule.update({ where: { id: transfer.targetId }, data: transfer.target });
@@ -1273,7 +1273,7 @@ router.post("/sales/:id/collect", auth_1.authenticate, async (req, res) => {
                 data: { paidAmount, dueAmount: roundMoney(sale.saleAmount - paidAmount), status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
             });
             const scheduleId = b.scheduleId == null ? undefined : (0, real_estate_validation_1.reqString)(b.scheduleId, "scheduleId", 100);
-            await allocateToSchedule(tx, upd, amount, (0, installment_receipts_1.paymentDate)(b.paidDate), scheduleId, b.carryForward);
+            await allocateToSchedule(tx, upd, amount, (0, installment_receipts_1.paymentDate)(b.paidDate), scheduleId, b.carryForward, b.method === "CASH" ? "CASH" : undefined);
             return upd;
         });
         res.json({ success: true, data: updated, message: "Collection recorded" });

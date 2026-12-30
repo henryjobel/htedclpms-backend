@@ -31,13 +31,15 @@ function receiptsFor(row) {
     return [{ amount: row.paidAmount, paidDate: row.paidDate, legacy: true }];
 }
 // Corrections undo the most recently entered amounts first, including backdated entries.
-function changeReceipts(row, delta, date) {
+function changeReceipts(row, delta, date, method, chequeNo) {
     const receipts = receiptsFor(row).map(receipt => ({ ...receipt }));
     if (delta > 0)
-        receipts.push({ amount: delta, paidDate: date, legacy: false });
+        receipts.push({ amount: delta, paidDate: date, legacy: false, method, chequeNo });
     let undo = -delta;
     while (undo > 0 && receipts.length) {
         const last = receipts[receipts.length - 1];
+        if (last.chequeNo)
+            throw (0, real_estate_validation_1.httpError)(409, "A cleared cheque cannot be reversed through a sale edit");
         const removed = Math.min(undo, last.amount);
         undo -= removed;
         last.amount -= removed;

@@ -313,7 +313,7 @@ async function findPlanForSale(tx: any, sale: { id: string; unitId: string }) {
     });
 }
 
-async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number, received = new Date(), scheduleId?: string, carryForward?: CarryRequest) {
+async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; customerName?: string; customerPhone?: string | null }, delta: number, received = new Date(), scheduleId?: string, carryForward?: CarryRequest, method?: string) {
   if (!delta) return;
   const plan = await findPlanForSale(tx, sale);
   if (carryForward && !scheduleId) throw httpError(400, "Select an installment to carry forward");
@@ -339,7 +339,7 @@ async function allocateToSchedule(tx: any, sale: { id: string; unitId: string; c
       const take = Math.min(remaining, left); left = roundMoney(left - take);
       const newPaid = roundMoney(row.paidAmount + take);
       await tx.installmentSchedule.update({ where: { id: row.id },
-        data: { ...transfer?.source, paidAmount: newPaid, ...changeReceipts(row, take, received),
+        data: { ...transfer?.source, paidAmount: newPaid, ...changeReceipts(row, take, received, method),
           status: transfer || newPaid >= row.amount ? "paid" : "partial" } });
       if (transfer) {
         await tx.installmentSchedule.update({ where: { id: transfer.targetId }, data: transfer.target });
@@ -1224,7 +1224,7 @@ router.post("/sales/:id/collect", authenticate, async (req: Request, res: Respon
         data: { paidAmount, dueAmount: roundMoney(sale.saleAmount - paidAmount), status: paidAmount >= sale.saleAmount ? "PAID" : "PARTIAL" },
       });
       const scheduleId = b.scheduleId == null ? undefined : reqString(b.scheduleId, "scheduleId", 100);
-      await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId, b.carryForward);
+      await allocateToSchedule(tx, upd, amount, paymentDate(b.paidDate), scheduleId, b.carryForward, b.method === "CASH" ? "CASH" : undefined);
       return upd;
     });
     res.json({ success: true, data: updated, message: "Collection recorded" });

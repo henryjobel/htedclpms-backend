@@ -1,4 +1,6 @@
 interface Receipt {
+    method?: string | null;
+    chequeNo?: string | null;
     paidDate: Date | null;
     amount: number;
     legacy: boolean;
@@ -12,9 +14,11 @@ export declare function dhakaMidnight(date?: Date): Date;
 export declare function overdueDays(due: Date, today: Date): number;
 export declare function paymentDate(value: unknown): Date;
 export declare function receiptsFor(row: ScheduleBalance): Receipt[];
-export declare function changeReceipts(row: ScheduleBalance, delta: number, date: Date): {
+export declare function changeReceipts(row: ScheduleBalance, delta: number, date: Date, method?: string, chequeNo?: string): {
     receipts: {
         set: {
+            method?: string | null;
+            chequeNo?: string | null;
             paidDate: Date | null;
             amount: number;
             legacy: boolean;

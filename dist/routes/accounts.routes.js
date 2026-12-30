@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+const installment_cheques_1 = require("../lib/installment-cheques");
 const installment_receipts_1 = require("../lib/installment-receipts");
 const account_book_movements_1 = require("../lib/account-book-movements");
 const account_book_1 = require("../lib/account-book");
@@ -701,7 +702,7 @@ router.post("/installments/:id/pay", auth_1.authenticate, async (req, res) => {
                 where: { id: scheduleId },
                 data: {
                     paidAmount: newPaidAmount,
-                    ...(0, installment_receipts_1.changeReceipts)(schedule, paymentAmount, paidDate),
+                    ...(0, installment_receipts_1.changeReceipts)(schedule, paymentAmount, paidDate, "CASH"),
                     status: newPaidAmount >= schedule.amount ? "paid" : "partial",
                 },
             });
@@ -732,6 +733,8 @@ router.delete("/installments/:id", auth_1.authenticate, async (req, res) => {
         const existing = await prisma_1.prisma.installment.findUnique({ where: { id: installmentId }, select: { id: true } });
         if (!existing)
             return res.status(404).json({ error: "Installment not found" });
+        if (await prisma_1.prisma.chequeEntry.findFirst({ where: { installmentId } }))
+            throw (0, real_estate_validation_1.httpError)(409, "Plan has linked cheques");
         await prisma_1.prisma.$transaction([
             prisma_1.prisma.installmentSchedule.deleteMany({ where: { installmentId } }),
             prisma_1.prisma.installment.delete({ where: { id: installmentId } }),
@@ -804,6 +807,8 @@ router.delete("/bank-transactions/:id", auth_1.authenticate, async (req, res) =>
             });
             if (!transaction)
                 throw new Error("Bank transaction not found");
+            if (transaction.id.startsWith("installment-cheque-"))
+                throw new Error("Linked installment receipt cannot be deleted");
             const reverseAmount = transaction.type === "credit" ? -transaction.amount : transaction.amount;
             await tx.bankAccount.update({
                 where: { id: transaction.bankAccountId },
@@ -1011,6 +1016,26 @@ router.delete("/bank-reconciliations/:id", auth_1.authenticate, async (req, res)
         res.status(500).json({ error: "Server error" });
     }
 });
+router.post("/installments/:id/cheques", auth_1.authenticate, async (req, res) => {
+    try {
+        const result = await prisma_1.prisma.$transaction(tx => (0, installment_cheques_1.scheduleCheques)(tx, String(req.params.id), req.body), { timeout: 30000 });
+        res.status(201).json({ success: true, data: result });
+    }
+    catch (err) {
+        if (err.code === "P2002")
+            return res.status(409).json({ error: "Cheque number already used" });
+        res.status((0, real_estate_validation_1.errorStatus)(err)).json({ error: err.message });
+    }
+});
+router.patch("/cheques/:id/installment", auth_1.authenticate, async (req, res) => {
+    try {
+        const result = await prisma_1.prisma.$transaction(tx => (0, installment_cheques_1.updateInstallmentCheque)(tx, String(req.params.id), req.body), { timeout: 60000 });
+        res.json({ success: true, data: result });
+    }
+    catch (err) {
+        res.status((0, real_estate_validation_1.errorStatus)(err)).json({ error: err.message });
+    }
+});
 // GET /api/accounts/cheques
 router.get("/cheques", auth_1.authenticate, async (_req, res) => {
     try {
@@ -1029,6 +1054,8 @@ router.get("/cheques", auth_1.authenticate, async (_req, res) => {
 // POST /api/accounts/cheques
 router.post("/cheques", auth_1.authenticate, async (req, res) => {
     try {
+        if ("installmentId" in req.body)
+            return res.status(400).json({ error: "Use installment collection" });
         const item = await prisma_1.prisma.chequeEntry.create({
             data: {
                 ...req.body,
@@ -1047,6 +1074,8 @@ router.post("/cheques", auth_1.authenticate, async (req, res) => {
 // PUT /api/accounts/cheques/:id
 router.put("/cheques/:id", auth_1.authenticate, async (req, res) => {
     try {
+        if ("installmentId" in req.body || (await prisma_1.prisma.chequeEntry.findUnique({ where: { id: String(req.params.id) } }))?.installmentId)
+            return res.status(409).json({ error: "Use installment cheque actions" });
         const item = await prisma_1.prisma.chequeEntry.update({
             where: { id: req.params.id },
             data: {
@@ -1066,6 +1095,8 @@ router.put("/cheques/:id", auth_1.authenticate, async (req, res) => {
 // DELETE /api/accounts/cheques/:id
 router.delete("/cheques/:id", auth_1.authenticate, async (req, res) => {
     try {
+        if ((await prisma_1.prisma.chequeEntry.findUnique({ where: { id: String(req.params.id) } }))?.installmentId)
+            return res.status(409).json({ error: "Cancel the installment cheque instead" });
         await prisma_1.prisma.chequeEntry.delete({ where: { id: req.params.id } });
         res.json({ success: true, message: "Cheque deleted" });
     }

@@ -58,7 +58,8 @@ export async function accountBookMovements(projectId?: string) {
       for (const [index, receipt] of receiptsFor(row).entries()) {
         const applied = Math.min(available, cents(receipt.amount));
         add({ id: row.id + "/" + index, projectId: plan.projectId }, "in", "Installment", applied / 100,
-          receipt.paidDate, [plan.unit, plan.client, row.label].filter(Boolean).join(" · "), unitId);
+          receipt.paidDate, [plan.unit, plan.client, row.label, receipt.chequeNo ? "Cheque " + receipt.chequeNo : receipt.method].filter(Boolean).join(" / "), unitId,
+          receipt.method === "CHEQUE" ? { bankIn: applied / 100 } : receipt.method === "CASH" ? { cashIn: applied / 100 } : undefined);
         available -= applied;
       }
     }
@@ -126,6 +127,7 @@ export async function accountBookMovements(projectId?: string) {
   const vouchersById = new Map(vouchers.map(v => [v.id, v]));
   const pairedVouchers = new Set<string>();
   for (const t of bank) {
+    if (t.id.startsWith("installment-cheque-")) continue;
     const match = /^(book-[a-f0-9-]+)-(credit|debit)$/i.exec(t.id);
     if (match && transfers.has(match[1])) continue;
     const pair = pairs.get(t.id);
@@ -172,7 +174,7 @@ export async function accountBookMovements(projectId?: string) {
   for (const r of parties) add(r, "out", "Party payment", r.paidAmount, null, r.name);
   for (const r of maintenance) if (r.status.toLowerCase() === "completed")
     add({ id: r.id, projectId: r.asset.projectId }, "out", "Maintenance", r.cost, r.maintenanceDate, r.asset.name + " · " + r.description);
-  for (const r of cheques) add(r, r.type === "RECEIVED" ? "in" : "out", "Cleared cheque", r.amount, r.clearedDate, r.chequeNo + " · " + r.payeeName);
+  for (const r of cheques) if (!r.installmentId) add(r, r.type === "RECEIVED" ? "in" : "out", "Cleared cheque", r.amount, r.clearedDate, r.chequeNo + " · " + r.payeeName);
   rows.sort((a, b) => Number(b.date) - Number(a.date) || a.id.localeCompare(b.id));
   return { projects, rows };
 }

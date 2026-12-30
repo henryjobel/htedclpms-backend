@@ -718,6 +718,8 @@ enum InstallmentStatus {
 }
 
 type InstallmentReceipt {
+  method   String?
+  chequeNo String?
   amount   Float
   paidDate DateTime?
   legacy   Boolean @default(false)
@@ -952,10 +954,13 @@ model SystemSetting {
 }
 
 model ChequeEntry {
+  issuingBank   String?
+  installmentId String?
   id            String       @id @default(cuid()) @map("_id")
   chequeNo      String       @unique
-  bankAccount   BankAccount  @relation(fields: [bankAccountId], references: [id])
-  bankAccountId String
+  bankAccount   BankAccount? @relation(fields: [bankAccountId], references: [id])
+  bankAccountId String?
+  receivedAs    String?
   type          ChequeType
   status        ChequeStatus @default(PENDING)
   payeeName     String

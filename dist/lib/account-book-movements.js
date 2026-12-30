@@ -44,7 +44,7 @@ async function accountBookMovements(projectId) {
         for (const row of plan.schedule) {
             for (const [index, receipt] of (0, installment_receipts_1.receiptsFor)(row).entries()) {
                 const applied = Math.min(available, cents(receipt.amount));
-                add({ id: row.id + "/" + index, projectId: plan.projectId }, "in", "Installment", applied / 100, receipt.paidDate, [plan.unit, plan.client, row.label].filter(Boolean).join(" · "), unitId);
+                add({ id: row.id + "/" + index, projectId: plan.projectId }, "in", "Installment", applied / 100, receipt.paidDate, [plan.unit, plan.client, row.label, receipt.chequeNo ? "Cheque " + receipt.chequeNo : receipt.method].filter(Boolean).join(" / "), unitId, receipt.method === "CHEQUE" ? { bankIn: applied / 100 } : receipt.method === "CASH" ? { cashIn: applied / 100 } : undefined);
                 available -= applied;
             }
         }
@@ -113,6 +113,8 @@ async function accountBookMovements(projectId) {
     const vouchersById = new Map(vouchers.map(v => [v.id, v]));
     const pairedVouchers = new Set();
     for (const t of bank) {
+        if (t.id.startsWith("installment-cheque-"))
+            continue;
         const match = /^(book-[a-f0-9-]+)-(credit|debit)$/i.exec(t.id);
         if (match && transfers.has(match[1]))
             continue;
@@ -177,7 +179,8 @@ async function accountBookMovements(projectId) {
         if (r.status.toLowerCase() === "completed")
             add({ id: r.id, projectId: r.asset.projectId }, "out", "Maintenance", r.cost, r.maintenanceDate, r.asset.name + " · " + r.description);
     for (const r of cheques)
-        add(r, r.type === "RECEIVED" ? "in" : "out", "Cleared cheque", r.amount, r.clearedDate, r.chequeNo + " · " + r.payeeName);
+        if (!r.installmentId)
+            add(r, r.type === "RECEIVED" ? "in" : "out", "Cleared cheque", r.amount, r.clearedDate, r.chequeNo + " · " + r.payeeName);
     rows.sort((a, b) => Number(b.date) - Number(a.date) || a.id.localeCompare(b.id));
     return { projects, rows };
 }
