@@ -34,6 +34,12 @@ async function scheduleCheques(tx, installmentId, input) {
     if (!Array.isArray(body.cheques) || !body.cheques.length || body.cheques.length > 100)
         throw (0, real_estate_validation_1.httpError)(400, "Enter between 1 and 100 cheques");
     const { plan, due } = await loadPlan(tx, installmentId);
+    const scheduleId = body.scheduleId == null ? null : (0, real_estate_validation_1.reqString)(body.scheduleId, "Installment", 100);
+    const target = plan.schedule.find(row => row.id === scheduleId);
+    if (scheduleId && !target)
+        throw (0, real_estate_validation_1.httpError)(400, "Select an installment from this plan");
+    const remarks = ["Installment", plan.unit, target?.label,
+        target?.dueDate.toLocaleDateString("en-GB", { timeZone: "Asia/Dhaka" })].filter(Boolean).join(" / ");
     const issueDate = (0, installment_receipts_1.paymentDate)(body.receivedDate);
     const data = body.cheques.map(value => {
         const item = (0, real_estate_validation_1.asRecord)(value);
@@ -44,12 +50,18 @@ async function scheduleCheques(tx, installmentId, input) {
             throw (0, real_estate_validation_1.httpError)(400, "Deposit dates must be on or after receipt");
         if (!Number.isSafeInteger(cents(amount)) || cents(amount) / 100 !== amount)
             throw (0, real_estate_validation_1.httpError)(400, "Use up to two decimal places");
-        return { installmentId, issuingBank, bankAccountId, issueDate, chequeNo, chequeDate, amount, payeeName: plan.client,
-            type: "RECEIVED", remarks: "Installment / " + plan.unit };
+        return { installmentId, scheduleId, issuingBank, bankAccountId, issueDate, chequeNo, chequeDate, amount, payeeName: plan.client,
+            type: "RECEIVED", remarks };
     });
     const pending = await tx.chequeEntry.findMany({ where: { installmentId, status: { in: [...open] } } });
     const reserved = pending.reduce((n, c) => n + cents(c.amount), 0);
-    if (data.reduce((n, c) => n + cents(c.amount), 0) > due - reserved)
+    const total = data.reduce((n, c) => n + cents(c.amount), 0);
+    if (target) {
+        const held = pending.reduce((sum, c) => c.scheduleId === scheduleId ? sum + cents(c.amount) : sum, 0);
+        if (total > cents(target.amount) - cents(target.paidAmount) - held)
+            throw (0, real_estate_validation_1.httpError)(409, "Cheque total exceeds the selected installment after pending cheques");
+    }
+    if (total > due - reserved)
         throw (0, real_estate_validation_1.httpError)(409, "Cheque total exceeds the remaining installments after pending cheques");
     // Serialize competing batches and cash payments on the plan.
     await tx.installment.update({ where: { id: installmentId }, data: { updatedAt: new Date() } });
@@ -89,10 +101,21 @@ async function updateInstallmentCheque(tx, id, input) {
     let remaining = cents(cheque.amount);
     if (remaining > due)
         throw (0, real_estate_validation_1.httpError)(409, "Cheque exceeds the current balance. Review cash payments first.");
+    // Whole-plan cheques can only use the unreserved portion of each installment.
+    const held = new Map();
+    if (!cheque.scheduleId) {
+        const pending = await tx.chequeEntry.findMany({ where: { installmentId: plan.id, status: { in: [...open] } } });
+        for (const c of pending) {
+            if (c.scheduleId)
+                held.set(c.scheduleId, (held.get(c.scheduleId) ?? 0) + cents(c.amount));
+        }
+    }
     for (const row of plan.schedule) {
+        if (cheque.scheduleId && row.id !== cheque.scheduleId)
+            continue;
         if (!remaining)
             break;
-        const applied = Math.min(remaining, cents(row.amount) - cents(row.paidAmount));
+        const applied = Math.min(remaining, cents(row.amount) - cents(row.paidAmount) - (held.get(row.id) ?? 0));
         if (applied <= 0)
             continue;
         const paidAmount = (cents(row.paidAmount) + applied) / 100;
@@ -102,6 +125,8 @@ async function updateInstallmentCheque(tx, id, input) {
             } });
         remaining -= applied;
     }
+    if (remaining)
+        throw (0, real_estate_validation_1.httpError)(409, "Insufficient installment balance. Review payments and pending cheques.");
     const paid = (cents(plan.paid) + cents(cheque.amount)) / 100;
     await tx.installment.update({ where: { id: plan.id }, data: { paid, status: paid >= plan.totalAmount ? "COMPLETED" : "ACTIVE" } });
     if (sale) {

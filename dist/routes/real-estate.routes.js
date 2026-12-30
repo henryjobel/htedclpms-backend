@@ -1179,6 +1179,10 @@ router.put("/sales/:id/installment-plan", auth_1.authenticate, async (req, res) 
             };
             if (plan) {
                 const editableIds = plan.schedule.filter(row => !row.paidAmount && !row.carriedIn && !row.carriedOut).map(row => row.id);
+                if (editableIds.length && await tx.chequeEntry.findFirst({
+                    where: { installmentId: plan.id, scheduleId: { in: editableIds }, status: { in: ["PENDING", "DEPOSITED"] } },
+                }))
+                    throw (0, real_estate_validation_1.httpError)(409, "Clear or cancel cheques linked to unpaid installments before replacing the schedule.");
                 if (editableIds.length)
                     await tx.installmentSchedule.deleteMany({ where: { installmentId: plan.id, id: { in: editableIds } } });
                 await tx.installment.update({ where: { id: plan.id }, data: { ...planData, ...(rows.length ? { schedule: { create: rows } } : {}) } });

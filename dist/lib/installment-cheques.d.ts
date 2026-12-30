@@ -10,6 +10,7 @@ export declare function updateInstallmentCheque(tx: Tx, id: string, input: unkno
     status: import("@prisma/client").$Enums.ChequeStatus;
     remarks: string | null;
     bankAccountId: string | null;
+    scheduleId: string | null;
     issuingBank: string | null;
     installmentId: string | null;
     chequeNo: string;
