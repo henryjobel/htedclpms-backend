@@ -79,10 +79,16 @@ async function updateInstallmentCheque(tx, id, input) {
         throw (0, real_estate_validation_1.httpError)(409, "Cheque already finalized");
     if (status !== "CLEARED" && status !== "DEPOSITED" && status !== "BOUNCED" && status !== "CANCELLED")
         throw (0, real_estate_validation_1.httpError)(400, "Invalid cheque status");
-    if (status === "DEPOSITED" && (0, installment_receipts_1.dhakaMidnight)() < (0, installment_receipts_1.dhakaMidnight)(cheque.chequeDate))
-        throw (0, real_estate_validation_1.httpError)(400, "The scheduled deposit date has not arrived");
-    if (status !== "CLEARED")
+    // The planned deposit date is a reminder. Only actual events constrain posting.
+    if (status === "BOUNCED" || status === "CANCELLED")
         return tx.chequeEntry.update({ where: { id }, data: { status } });
+    const depositedDate = cheque.depositedDate ?? (body.depositedDate != null
+        ? (0, real_estate_validation_1.validDate)(body.depositedDate, "Deposit date") : status === "DEPOSITED" ? new Date() : null);
+    if (depositedDate && ((0, installment_receipts_1.dhakaMidnight)(depositedDate) < (0, installment_receipts_1.dhakaMidnight)(cheque.issueDate) ||
+        (0, installment_receipts_1.dhakaMidnight)(depositedDate) > (0, installment_receipts_1.dhakaMidnight)()))
+        throw (0, real_estate_validation_1.httpError)(400, "Deposit date must be between cheque receipt and today");
+    if (status === "DEPOSITED")
+        return tx.chequeEntry.update({ where: { id }, data: { status, depositedDate } });
     const receivedAs = body.receivedAs;
     if (receivedAs !== "BANK" && receivedAs !== "CASH")
         throw (0, real_estate_validation_1.httpError)(400, "Choose cash or bank account");
@@ -95,8 +101,8 @@ async function updateInstallmentCheque(tx, id, input) {
             throw (0, real_estate_validation_1.httpError)(400, "Choose an active account matching the receipt method");
     }
     const date = (0, installment_receipts_1.paymentDate)(body.clearedDate);
-    if ((0, installment_receipts_1.dhakaMidnight)(date) < (0, installment_receipts_1.dhakaMidnight)(cheque.chequeDate))
-        throw (0, real_estate_validation_1.httpError)(400, "Clearance cannot precede the scheduled deposit date");
+    if ((0, installment_receipts_1.dhakaMidnight)(date) < (0, installment_receipts_1.dhakaMidnight)(depositedDate ?? cheque.issueDate))
+        throw (0, real_estate_validation_1.httpError)(400, "Money cannot be received before the cheque was received or deposited");
     const { plan, sale, due } = await loadPlan(tx, cheque.installmentId);
     let remaining = cents(cheque.amount);
     if (remaining > due)
@@ -141,6 +147,6 @@ async function updateInstallmentCheque(tx, id, input) {
                 projectId: plan.projectId, amount: cheque.amount, balance: account.balance, type: "credit", transDate: date,
                 description: [plan.unit, plan.client, "Cheque " + cheque.chequeNo].join(" / ") } });
     }
-    return tx.chequeEntry.update({ where: { id }, data: { status, clearedDate: date, receivedAs, bankAccountId: accountId } });
+    return tx.chequeEntry.update({ where: { id }, data: { status, depositedDate, clearedDate: date, receivedAs, bankAccountId: accountId } });
 }
 //# sourceMappingURL=installment-cheques.js.map

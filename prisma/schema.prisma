@@ -954,6 +954,7 @@ model SystemSetting {
 }
 
 model ChequeEntry {
+  depositedDate DateTime?
   scheduleId    String?
   issuingBank   String?
   installmentId String?

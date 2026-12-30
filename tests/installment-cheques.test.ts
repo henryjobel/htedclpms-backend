@@ -31,7 +31,7 @@ function fixture() {
     })),
   });
   const clear = (id: string) => updateInstallmentCheque(tx, id, { status: "CLEARED", receivedAs: "CASH" });
-  return { batch, clear, plan, sale, schedule };
+  return { batch, clear, plan, sale, schedule, entries, tx };
 }
 
 test("five cheques settle only the selected installment as each clears", async () => {
@@ -58,4 +58,26 @@ test("whole-plan cheques use oldest available dues while preserving reservations
   await clear("4");
   await clear("5");
   assert.deepEqual(schedule.map(r => r.paidAmount), [1000, 1000]);
+});
+
+test("actual deposit and receipt dates take precedence over the planned date", async () => {
+  const { batch, tx, entries, sale, schedule } = fixture();
+  await batch("current", 2);
+  entries[0].chequeDate = new Date("2030-01-01");
+  const deposit = (depositedDate: string) => updateInstallmentCheque(tx, "0", { status: "DEPOSITED", depositedDate });
+  const receive = (id: string, clearedDate: string) => updateInstallmentCheque(tx, id, {
+    status: "CLEARED", receivedAs: "CASH", clearedDate,
+  });
+  await assert.rejects(deposit("2024-12-31"), /Deposit date/);
+  await assert.rejects(deposit("2999-01-01"), /Deposit date/);
+  await deposit("2025-01-04");
+  assert.equal(sale.paidAmount, 0);
+  await assert.rejects(receive("0", "2025-01-03"), /before/);
+  await receive("0", "2025-01-06");
+  assert.deepEqual(entries[0].depositedDate, new Date("2025-01-04"));
+  assert.deepEqual(entries[0].clearedDate, new Date("2025-01-06"));
+  assert.equal(sale.paidAmount, 1000);
+  assert.deepEqual((schedule[1].receipts[0] as any).paidDate, new Date("2025-01-06"));
+  await receive("1", "2025-02-01");
+  assert.equal(sale.paidAmount, 2000);
 });
