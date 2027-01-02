@@ -344,6 +344,9 @@ enum PropertyUnitStatus {
 }
 
 model PropertyBooking {
+  paymentMethod String?
+  chequeId      String?
+  cheque        ChequeEntry? @relation(fields: [chequeId], references: [id], onDelete: Restrict)
   id            String               @id @default(cuid()) @map("_id")
   bookingNo     String               @unique
   customerName  String
@@ -954,6 +957,7 @@ model SystemSetting {
 }
 
 model ChequeEntry {
+  bookings      PropertyBooking[]
   depositedDate DateTime?
   scheduleId    String?
   issuingBank   String?

@@ -501,7 +501,7 @@ router.get("/units/:id", authenticate, async (req: Request, res: Response) => {
         project: { select: { id: true, name: true } },
         block: { select: { id: true, name: true } },
         road: { select: { id: true, name: true } },
-        bookings: { orderBy: { bookingDate: "desc" } },
+        bookings: { orderBy: { bookingDate: "desc" }, include: { cheque: true } },
         sales: { orderBy: { saleDate: "desc" } },
       },
     });
@@ -654,6 +654,7 @@ router.get("/bookings", authenticate, async (_req: Request, res: Response) => {
   try {
     const bookings = await prisma.propertyBooking.findMany({
       include: {
+        cheque: true,
         project: { select: { name: true } },
         unit: { select: { unitNo: true, type: true } },
       },
@@ -667,24 +668,55 @@ router.get("/bookings", authenticate, async (_req: Request, res: Response) => {
 
 router.post("/bookings", authenticate, async (req: Request, res: Response) => {
   try {
-    const bookingNo = `BK-${Date.now()}`;
-    const booking = await prisma.propertyBooking.create({
-      data: {
-        ...req.body,
-        bookingNo,
-        bookingDate: req.body.bookingDate ? new Date(req.body.bookingDate) : undefined,
-      },
-    });
-
-    const liveSale = await prisma.propertySale.findFirst({ where: { unitId: req.body.unitId, status: { not: "CANCELLED" } } });
-    await prisma.propertyUnit.update({
-      where: { id: req.body.unitId },
-      data: { status: liveSale ? "SOLD" : "BOOKED" },
+    const body = asRecord(req.body);
+    const unitId = reqString(body.unitId, "unitId");
+    const projectId = reqString(body.projectId, "projectId");
+    const paymentMethod = body.paymentMethod ?? "CASH";
+    if (paymentMethod !== "CASH" && paymentMethod !== "CHEQUE") throw httpError(400, "Select cash or cheque.");
+    const chequeDetails = paymentMethod === "CHEQUE" ? {
+      chequeNo: reqString(body.chequeNo, "Cheque number", 80),
+      issuingBank: reqString(body.issuingBank, "Issuing bank", 150),
+      chequeDate: validDate(body.chequeDate, "Cheque date"),
+    } : null;
+    const details = {
+      customerName: reqString(body.customerName, "customerName", 200),
+      customerPhone: optString(body.customerPhone, "customerPhone", 50),
+      customerAddress: optString(body.customerAddress, "customerAddress"),
+      customerEmail: optString(body.customerEmail, "customerEmail"),
+      remarks: optString(body.remarks, "remarks"),
+      bookingAmount: finiteNumber(body.bookingAmount ?? 0, "bookingAmount", { min: 0, exclusiveMin: !!chequeDetails }),
+      bookingDate: body.bookingDate ? validDate(body.bookingDate, "bookingDate") : undefined,
+    };
+    const booking = await prisma.$transaction(async (tx) => {
+      const unit = await tx.propertyUnit.findUnique({
+        where: { id: unitId },
+        include: {
+          sales: { where: { status: { not: "CANCELLED" } }, select: { id: true } },
+          bookings: { where: { status: "ACTIVE" }, select: { id: true, status: true } },
+        },
+      });
+      if (!unit || unit.projectId !== projectId) throw httpError(400, "Select a unit from this project.");
+      if (summarizeUnit(unit, unit.sales, unit.bookings).effectiveStatus !== "AVAILABLE") {
+        throw httpError(409, "This unit is no longer available for booking.");
+      }
+      await tx.propertyUnit.update({ where: { id: unitId }, data: { status: "BOOKED" } });
+      const bookingNo = `BK-${Date.now()}`;
+      const cheque = chequeDetails && await tx.chequeEntry.create({ data: {
+        ...chequeDetails, type: "RECEIVED", status: "PENDING", payeeName: details.customerName,
+        amount: details.bookingAmount, issueDate: details.bookingDate, remarks: `Booking ${bookingNo} / ${unit.unitNo}`,
+      } });
+      return tx.propertyBooking.create({
+        data: { ...details, projectId, unitId, bookingNo, paymentMethod, chequeId: cheque?.id },
+      });
     });
 
     res.status(201).json({ success: true, data: booking });
   } catch (err: unknown) {
-    res.status(400).json({ error: (err as Error).message });
+    if (err?.code === "P2002") return res.status(409).json({ error: "Duplicate cheque or booking number. Check the number and try again." });
+    if ((err as { code?: string }).code === "P2034") {
+      return res.status(409).json({ error: "The unit changed. Reopen it to check availability." });
+    }
+    res.status(errorStatus(err)).json({ error: (err as Error).message });
   }
 });
 
@@ -694,6 +726,9 @@ router.put("/bookings/:id", authenticate, async (req: Request, res: Response) =>
       where: { id: req.params.id as string },
     });
     if (!existing) return res.status(404).json({ error: "Booking not found" });
+    if (["chequeId", "cheque", "paymentMethod"].some(key => key in req.body) ||
+        (existing.chequeId && req.body.bookingAmount !== undefined && Number(req.body.bookingAmount) !== existing.bookingAmount))
+      return res.status(400).json({ error: "The recorded booking payment cannot be replaced here." });
 
     const booking = await prisma.propertyBooking.update({
       where: { id: req.params.id as string },
@@ -732,6 +767,7 @@ router.delete("/bookings/:id", authenticate, async (req: Request, res: Response)
       if (linkedSale) {
         await tx.propertySale.update({ where: { id: linkedSale.id }, data: { bookingId: null } });
       }
+      if (booking.chequeId) await tx.chequeEntry.updateMany({ where: { id: booking.chequeId, status: { in: ["PENDING", "DEPOSITED"] } }, data: { status: "CANCELLED" } });
       await tx.propertyBooking.delete({ where: { id: bookingId } });
       await tx.propertyUnit.update({
         where: { id: booking.unitId },
@@ -747,34 +783,39 @@ router.delete("/bookings/:id", authenticate, async (req: Request, res: Response)
 // POST /api/real-estate/bookings/:id/cancel
 router.post("/bookings/:id/cancel", authenticate, async (req: Request, res: Response) => {
   try {
-    const booking = await prisma.propertyBooking.findUnique({ where: { id: req.params.id as string } });
-    if (!booking) return res.status(404).json({ error: "Booking not found" });
-    if (booking.status === "CONVERTED") {
-      return res.status(400).json({ error: "Converted booking cannot be cancelled" });
-    }
+    const updated = await prisma.$transaction(async tx => {
+      const booking = await tx.propertyBooking.findUnique({ where: { id: req.params.id as string } });
+      if (!booking) throw httpError(404, "Booking not found");
+      if (booking.status === "CONVERTED") {
+        throw httpError(400, "Converted booking cannot be cancelled");
+      }
 
-    const refundAmount = Number(req.body.refundAmount || 0);
-    const remarks = req.body.remarks
-      ? `${booking.remarks ? `${booking.remarks} | ` : ""}Cancelled: ${req.body.remarks}${refundAmount > 0 ? ` | Refund: ${refundAmount}` : ""}`
-      : booking.remarks;
+      const cheque = booking.chequeId && await tx.chequeEntry.findUnique({ where: { id: booking.chequeId } });
+      if (cheque) await tx.chequeEntry.updateMany({ where: { id: cheque.id, status: { in: ["PENDING", "DEPOSITED"] } }, data: { status: "CANCELLED" } });
+      const refundAmount = cheque && cheque.status !== "CLEARED" ? 0 : Number(req.body.refundAmount || 0);
+      const remarks = req.body.remarks
+        ? `${booking.remarks ? `${booking.remarks} | ` : ""}Cancelled: ${req.body.remarks}${refundAmount > 0 ? ` | Refund: ${refundAmount}` : ""}`
+        : booking.remarks;
 
-    const updated = await prisma.propertyBooking.update({
-      where: { id: booking.id },
-      data: {
-        status: "CANCELLED",
-        remarks,
-      },
-    });
+      const cancelled = await tx.propertyBooking.update({
+        where: { id: booking.id },
+        data: {
+          status: "CANCELLED",
+          remarks,
+        },
+      });
 
-    const liveSale = await prisma.propertySale.findFirst({ where: { unitId: booking.unitId, status: { not: "CANCELLED" } } });
-    await prisma.propertyUnit.update({
-      where: { id: booking.unitId },
-      data: { status: liveSale ? "SOLD" : "AVAILABLE" },
+      const liveSale = await tx.propertySale.findFirst({ where: { unitId: booking.unitId, status: { not: "CANCELLED" } } });
+      await tx.propertyUnit.update({
+        where: { id: booking.unitId },
+        data: { status: liveSale ? "SOLD" : "AVAILABLE" },
+      });
+      return cancelled;
     });
 
     res.json({ success: true, data: updated });
-  } catch {
-    res.status(500).json({ error: "Server error" });
+  } catch (err) {
+    res.status(errorStatus(err, 500)).json({ error: (err as Error).message });
   }
 });
 
@@ -854,8 +895,10 @@ async function checkSaleLinks(tx: any, links: { projectId: string; unitId: strin
   if (!unit) throw httpError(400, "Unit not found");
   if (unit.projectId !== links.projectId) throw httpError(400, "Unit does not belong to the selected project");
   if (links.bookingId) {
-    const booking = await tx.propertyBooking.findUnique({ where: { id: links.bookingId }, select: { id: true, unitId: true, projectId: true, status: true } });
+    const booking = await tx.propertyBooking.findUnique({ where: { id: links.bookingId }, include: { cheque: true } });
     if (!booking) throw httpError(400, "Booking not found");
+    if (!saleId && booking.paymentMethod === "CHEQUE" && booking.cheque?.status !== "CLEARED")
+      throw httpError(409, "Clear the booking cheque in the cheque register before converting this booking to a sale.");
     if (booking.unitId !== links.unitId || booking.projectId !== links.projectId)
       throw httpError(400, "Booking does not belong to the selected unit/project");
     const bookingSale = await tx.propertySale.findUnique({ where: { bookingId: links.bookingId }, select: { id: true } });

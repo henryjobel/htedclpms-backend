@@ -1127,6 +1127,13 @@ router.post("/cheques", authenticate, async (req: Request, res: Response) => {
 // PUT /api/accounts/cheques/:id
 router.put("/cheques/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const booking = await prisma.propertyBooking.findFirst({ where: { chequeId: String(req.params.id) }, select: { bookingAmount: true, status: true } });
+    if (booking && (Number(req.body.amount) !== booking.bookingAmount || req.body.type !== "RECEIVED"))
+      return res.status(409).json({ error: "The received cheque must match the booking amount." });
+    if (booking?.status === "CONVERTED" && req.body.status !== "CLEARED")
+      return res.status(409).json({ error: "This cleared cheque is already included in a sale." });
+    if (booking?.status === "CANCELLED")
+      return res.status(409).json({ error: "This cheque belongs to a cancelled booking." });
     if ("installmentId" in req.body || (await prisma.chequeEntry.findUnique({ where: { id: String(req.params.id) } }))?.installmentId) return res.status(409).json({ error: "Use installment cheque actions" });
     const item = await prisma.chequeEntry.update({
       where: { id: req.params.id as string },
